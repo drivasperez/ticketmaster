@@ -1,0 +1,1240 @@
+//! `tk ui`: a terminal viewer over a ticket folder.
+//!
+//! The state and its key handling (`App`) are separate from drawing
+//! (`draw`) and from the terminal (`run`), so tests drive the app with keys
+//! and check what it draws on a test backend. Every change to a ticket goes
+//! through `Folder`, so the config's rules apply here as on the command
+//! line.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+
+use crate::folder::{Draw, Folder, NewTicket, Scope, Ticket};
+
+/// Which tickets the list shows, by status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Statuses {
+    Open,
+    All,
+    Only(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Mode {
+    Normal,
+    /// Typing a search; the query is live as it's typed.
+    Search,
+    /// Typing a new ticket's title.
+    NewTitle(String),
+    /// Picking a new ticket's kind.
+    NewKind {
+        title: String,
+        kind: usize,
+    },
+    /// Picking the selected ticket's status.
+    SetStatus {
+        pick: usize,
+    },
+    Help,
+}
+
+/// What the terminal loop has to do after a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    None,
+    Quit,
+    /// Open the note in the user's editor.
+    Edit(PathBuf),
+    /// Open the note in Obsidian.
+    Obsidian(PathBuf),
+}
+
+pub struct App {
+    folder: Folder,
+    tickets: Vec<Ticket>,
+    /// Each ticket's whole note, lowercased, for search.
+    texts: Vec<String>,
+    /// Indexes into `tickets` that pass the filters, in order.
+    shown: Vec<usize>,
+    list: ListState,
+    statuses: Statuses,
+    kind: Option<String>,
+    query: String,
+    mode: Mode,
+    /// The selected ticket's text and how far it's scrolled.
+    detail: String,
+    scroll: u16,
+    /// A line for the status bar, such as an error.
+    message: Option<String>,
+    /// What the folder looked like at the last scan, to notice changes.
+    seen: Vec<(PathBuf, Option<SystemTime>)>,
+    /// Status changes made here, newest last, for `u` to take back.
+    undo: Vec<Change>,
+}
+
+/// A status change made in the viewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Change {
+    id: String,
+    from: Option<String>,
+    to: String,
+}
+
+impl App {
+    pub fn new(folder: Folder) -> anyhow::Result<App> {
+        let mut app = App {
+            folder,
+            tickets: vec![],
+            texts: vec![],
+            shown: vec![],
+            list: ListState::default(),
+            statuses: Statuses::Open,
+            kind: None,
+            query: String::new(),
+            mode: Mode::Normal,
+            detail: String::new(),
+            scroll: 0,
+            message: None,
+            seen: vec![],
+            undo: vec![],
+        };
+        app.reload()?;
+        Ok(app)
+    }
+
+    pub fn selected(&self) -> Option<&Ticket> {
+        self.list
+            .selected()
+            .and_then(|i| self.shown.get(i))
+            .map(|&i| &self.tickets[i])
+    }
+
+    /// Reads the folder again, keeping the selected ticket selected.
+    pub fn reload(&mut self) -> anyhow::Result<()> {
+        let keep = self.selected().map(|t| t.id.clone());
+        self.load()?;
+        self.refilter(keep.as_deref());
+        Ok(())
+    }
+
+    /// Reads every ticket and its text.
+    fn load(&mut self) -> anyhow::Result<()> {
+        self.tickets = self.folder.list(Scope::All)?;
+        self.texts = self
+            .tickets
+            .iter()
+            .map(|t| {
+                std::fs::read_to_string(&t.path)
+                    .unwrap_or_default()
+                    .to_lowercase()
+            })
+            .collect();
+        self.seen = signature(&self.folder.dir);
+        Ok(())
+    }
+
+    /// Reloads if any note was added, removed or changed since the last scan.
+    pub fn reload_if_changed(&mut self) -> anyhow::Result<bool> {
+        if signature(&self.folder.dir) == self.seen {
+            return Ok(false);
+        }
+        self.reload()?;
+        Ok(true)
+    }
+
+    fn refilter(&mut self, keep: Option<&str>) {
+        self.shown = (0..self.tickets.len())
+            .filter(|&i| self.matches(i))
+            .collect();
+        let at = keep
+            .and_then(|id| self.shown.iter().position(|&i| self.tickets[i].id == id))
+            .or_else(|| {
+                self.list
+                    .selected()
+                    .map(|s| s.min(self.shown.len().saturating_sub(1)))
+            })
+            .or(Some(0))
+            .filter(|_| !self.shown.is_empty());
+        self.select(at);
+    }
+
+    fn select(&mut self, at: Option<usize>) {
+        let changed = at != self.list.selected();
+        self.list.select(at);
+        if changed {
+            self.scroll = 0;
+        }
+        self.detail = self
+            .selected()
+            .and_then(|t| std::fs::read_to_string(&t.path).ok())
+            .unwrap_or_default();
+    }
+
+    fn step(&mut self, by: isize) {
+        if self.shown.is_empty() {
+            return;
+        }
+        let last = self.shown.len() as isize - 1;
+        let at = self
+            .list
+            .selected()
+            .map_or(0, |s| s as isize + by)
+            .clamp(0, last);
+        self.select(Some(at as usize));
+    }
+
+    /// Moves the selected ticket's status `by` places through the config's
+    /// statuses, wrapping round.
+    fn cycle_status(&mut self, by: isize) -> anyhow::Result<()> {
+        let Some(t) = self.selected() else {
+            return Ok(());
+        };
+        let statuses = &self.folder.config.statuses;
+        let n = statuses.len() as isize;
+        let at = t
+            .status
+            .as_ref()
+            .and_then(|s| statuses.iter().position(|x| x == s))
+            .map_or(0, |i| (i as isize + by).rem_euclid(n));
+        let next = statuses[at as usize].clone();
+        self.set_status(next)
+    }
+
+    /// Sets the selected ticket's status, remembering the change for undo.
+    fn set_status(&mut self, next: String) -> anyhow::Result<()> {
+        let Some(t) = self.selected() else {
+            return Ok(());
+        };
+        if t.status.as_deref() == Some(next.as_str()) {
+            self.message = Some(format!("{} is already {next}", t.id));
+            return Ok(());
+        }
+        let id = t.id.clone();
+        let from = t.status.clone();
+        self.folder.set(&id, &[("status".into(), next.clone())])?;
+        self.message = Some(format!("{id} is {next} · u to undo"));
+        self.undo.push(Change { id, from, to: next });
+        self.reload()
+    }
+
+    /// Opens the status picker on the selected ticket's status.
+    fn pick_status(&mut self) {
+        let Some(t) = self.selected() else { return };
+        let pick = t
+            .status
+            .as_ref()
+            .and_then(|s| self.folder.config.statuses.iter().position(|x| x == s))
+            .unwrap_or(0);
+        self.mode = Mode::SetStatus { pick };
+    }
+
+    /// Takes back the last status change made here, unless the ticket has
+    /// changed status since, and selects the ticket.
+    fn undo(&mut self) -> anyhow::Result<()> {
+        let Some(change) = self.undo.pop() else {
+            self.message = Some("nothing to undo".into());
+            return Ok(());
+        };
+        let now = self.folder.find(&change.id)?;
+        if now.status.as_deref() != Some(change.to.as_str()) {
+            anyhow::bail!(
+                "{} is {} now, not {}, so it wasn't changed back",
+                change.id,
+                now.status.as_deref().unwrap_or("without a status"),
+                change.to
+            );
+        }
+        let Some(from) = change.from else {
+            anyhow::bail!(
+                "{} had no status before, so it wasn't changed back",
+                change.id
+            );
+        };
+        self.folder
+            .set(&change.id, &[("status".into(), from.clone())])?;
+        self.message = Some(format!("{} is {from} again", change.id));
+        self.load()?;
+        // Show it even if the filters would hide it now.
+        if !self.passes(&change.id) {
+            self.statuses = Statuses::All;
+            self.kind = None;
+            self.query.clear();
+        }
+        self.refilter(Some(&change.id));
+        Ok(())
+    }
+
+    fn passes(&self, id: &str) -> bool {
+        (0..self.tickets.len()).any(|i| self.tickets[i].id == id && self.matches(i))
+    }
+
+    /// Whether a ticket gets through the status, kind and search filters.
+    /// Search matches the name, the title, or anywhere in the note.
+    fn matches(&self, i: usize) -> bool {
+        let t = &self.tickets[i];
+        let config = &self.folder.config;
+        let status = match &self.statuses {
+            Statuses::Open => !config.is_closed(t.status.as_deref()),
+            Statuses::All => true,
+            Statuses::Only(s) => t.status.as_deref() == Some(s),
+        };
+        let query = self.query.to_lowercase();
+        status
+            && self
+                .kind
+                .as_ref()
+                .is_none_or(|k| t.kind.as_ref() == Some(k))
+            && (query.is_empty()
+                || t.id.to_lowercase().contains(&query)
+                || t.title.to_lowercase().contains(&query)
+                || self.texts.get(i).is_some_and(|x| x.contains(&query)))
+    }
+
+    fn cycle_filter(&mut self) {
+        let statuses = &self.folder.config.statuses;
+        self.statuses = match &self.statuses {
+            Statuses::Open => Statuses::All,
+            Statuses::All => statuses
+                .first()
+                .cloned()
+                .map_or(Statuses::Open, Statuses::Only),
+            Statuses::Only(s) => {
+                let i = statuses
+                    .iter()
+                    .position(|x| x == s)
+                    .map_or(statuses.len(), |i| i + 1);
+                statuses
+                    .get(i)
+                    .cloned()
+                    .map_or(Statuses::Open, Statuses::Only)
+            }
+        };
+        self.refilter(None);
+    }
+
+    fn cycle_kind(&mut self) {
+        let kinds = &self.folder.config.kinds;
+        self.kind = match &self.kind {
+            None => kinds.first().cloned(),
+            Some(k) => kinds
+                .iter()
+                .position(|x| x == k)
+                .and_then(|i| kinds.get(i + 1))
+                .cloned(),
+        };
+        self.refilter(None);
+    }
+
+    /// Handles a key. `draw` names new tickets.
+    pub fn key(&mut self, key: KeyEvent, draw: Draw) -> Action {
+        if key.kind != KeyEventKind::Press {
+            return Action::None;
+        }
+        self.message = None;
+        match self.handle(key, draw) {
+            Ok(action) => action,
+            Err(e) => {
+                self.message = Some(format!("{e:#}"));
+                Action::None
+            }
+        }
+    }
+
+    fn handle(&mut self, key: KeyEvent, draw: Draw) -> anyhow::Result<Action> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match &mut self.mode {
+            Mode::Help => {
+                self.mode = Mode::Normal;
+                return Ok(Action::None);
+            }
+            Mode::Search => {
+                match key.code {
+                    KeyCode::Enter => self.mode = Mode::Normal,
+                    KeyCode::Esc => {
+                        self.query.clear();
+                        self.mode = Mode::Normal;
+                    }
+                    KeyCode::Backspace => {
+                        self.query.pop();
+                    }
+                    KeyCode::Char(c) if !ctrl => self.query.push(c),
+                    KeyCode::Down => self.step(1),
+                    KeyCode::Up => self.step(-1),
+                    _ => return Ok(Action::None),
+                }
+                let keep = self.selected().map(|t| t.id.clone());
+                self.refilter(keep.as_deref());
+                return Ok(Action::None);
+            }
+            Mode::NewTitle(title) => {
+                match key.code {
+                    KeyCode::Esc => self.mode = Mode::Normal,
+                    KeyCode::Backspace => {
+                        title.pop();
+                    }
+                    KeyCode::Enter if !title.trim().is_empty() => {
+                        let title = std::mem::take(title);
+                        self.mode = Mode::NewKind { title, kind: 0 };
+                    }
+                    KeyCode::Char(c) if !ctrl => title.push(c),
+                    _ => {}
+                }
+                return Ok(Action::None);
+            }
+            Mode::NewKind { title, kind } => {
+                let n = self.folder.config.kinds.len();
+                match key.code {
+                    KeyCode::Esc => self.mode = Mode::Normal,
+                    KeyCode::Down | KeyCode::Char('j') => *kind = (*kind + 1) % n,
+                    KeyCode::Up | KeyCode::Char('k') => *kind = (*kind + n - 1) % n,
+                    KeyCode::Enter => {
+                        let title = std::mem::take(title);
+                        let kind = self.folder.config.kinds[*kind].clone();
+                        self.mode = Mode::Normal;
+                        let t = self.folder.create(
+                            &NewTicket {
+                                title: &title,
+                                kind: &kind,
+                                status: None,
+                                tags: &[],
+                                body: "",
+                            },
+                            draw,
+                        )?;
+                        self.message = Some(format!("made {}", t.id));
+                        // Show it even if the filters would hide it.
+                        self.statuses = Statuses::Open;
+                        self.kind = None;
+                        self.query.clear();
+                        self.list.select(None);
+                        self.load()?;
+                        self.refilter(Some(&t.id));
+                        return Ok(Action::Edit(t.path));
+                    }
+                    _ => {}
+                }
+                return Ok(Action::None);
+            }
+            Mode::SetStatus { pick } => {
+                let statuses = &self.folder.config.statuses;
+                let n = statuses.len();
+                let chosen = match key.code {
+                    KeyCode::Esc => {
+                        self.mode = Mode::Normal;
+                        return Ok(Action::None);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *pick = (*pick + 1) % n;
+                        return Ok(Action::None);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *pick = (*pick + n - 1) % n;
+                        return Ok(Action::None);
+                    }
+                    KeyCode::Enter => statuses[*pick].clone(),
+                    KeyCode::Char(c) => match c.to_digit(10) {
+                        Some(d) if (1..=n as u32).contains(&d) => statuses[d as usize - 1].clone(),
+                        _ => return Ok(Action::None),
+                    },
+                    _ => return Ok(Action::None),
+                };
+                self.mode = Mode::Normal;
+                self.set_status(chosen)?;
+                return Ok(Action::None);
+            }
+            Mode::Normal => {}
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return Ok(Action::Quit),
+            KeyCode::Char('c') if ctrl => return Ok(Action::Quit),
+            KeyCode::Char('j') | KeyCode::Down => self.step(1),
+            KeyCode::Char('k') | KeyCode::Up => self.step(-1),
+            KeyCode::Char('g') | KeyCode::Home => self.step(isize::MIN / 2),
+            KeyCode::Char('G') | KeyCode::End => self.step(isize::MAX / 2),
+            KeyCode::Char('d') if ctrl => self.scroll = self.scroll.saturating_add(10),
+            KeyCode::Char('u') if ctrl => self.scroll = self.scroll.saturating_sub(10),
+            KeyCode::Char('J') | KeyCode::PageDown => self.scroll = self.scroll.saturating_add(10),
+            KeyCode::Char('K') | KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(10),
+            KeyCode::Char('/') => {
+                self.query.clear();
+                self.mode = Mode::Search;
+                self.refilter(None);
+            }
+            KeyCode::Char('f') => self.cycle_filter(),
+            KeyCode::Char('t') => self.cycle_kind(),
+            KeyCode::Char('s') => self.pick_status(),
+            KeyCode::Char(']') => self.cycle_status(1)?,
+            KeyCode::Char('[') => self.cycle_status(-1)?,
+            KeyCode::Char('u') => self.undo()?,
+            KeyCode::Char('n') => self.mode = Mode::NewTitle(String::new()),
+            KeyCode::Char('r') => self.reload()?,
+            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('e') | KeyCode::Enter => {
+                if let Some(t) = self.selected() {
+                    return Ok(Action::Edit(t.path.clone()));
+                }
+            }
+            KeyCode::Char('o') => {
+                if let Some(t) = self.selected() {
+                    return Ok(Action::Obsidian(t.path.clone()));
+                }
+            }
+            _ => {}
+        }
+        Ok(Action::None)
+    }
+}
+
+/// The folder's notes and when each last changed.
+fn signature(dir: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {
+    let mut out: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "md"))
+        .map(|p| {
+            let m = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+            (p, m)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// How a status looks: closed ones green, ones before new tickets' status
+/// (such as draft) grey, others yellow, and the new status plain.
+fn status_style(app: &App, status: Option<&str>) -> Style {
+    let config = &app.folder.config;
+    let Some(s) = status else {
+        return Style::new().red();
+    };
+    let Some(rank) = config.statuses.iter().position(|x| x == s) else {
+        return Style::new().red();
+    };
+    let new = config
+        .statuses
+        .iter()
+        .position(|x| *x == config.new_status)
+        .unwrap_or(0);
+    if config.is_closed(Some(s)) {
+        Style::new().green()
+    } else if rank < new {
+        Style::new().dark_gray()
+    } else if rank == new {
+        Style::new()
+    } else {
+        Style::new().yellow()
+    }
+}
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    let [main, bar] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
+    // The list takes what its longest row needs, between 40% and 60%.
+    let longest = app
+        .shown
+        .iter()
+        .map(|&i| {
+            let t = &app.tickets[i];
+            t.id.len() + t.status.as_deref().unwrap_or("-").len() + t.title.chars().count() + 3
+        })
+        .max()
+        .unwrap_or(0) as u16;
+    let list_w = longest.clamp(main.width * 2 / 5, main.width * 3 / 5);
+    let [left, right] =
+        Layout::horizontal([Constraint::Length(list_w), Constraint::Min(1)]).areas(main);
+    draw_list(frame, app, left);
+    draw_detail(frame, app, right);
+    draw_bar(frame, app, bar);
+    match &app.mode {
+        Mode::Help => draw_help(frame),
+        Mode::NewTitle(title) => {
+            let area = popup(frame.area(), 60, 3);
+            frame.render_widget(Clear, area);
+            let text = Line::from(vec![Span::raw(title.as_str()), Span::raw("▏").dark_gray()]);
+            frame.render_widget(
+                Paragraph::new(text)
+                    .block(Block::bordered().title(" New ticket: title (Enter, Esc) ")),
+                area,
+            );
+        }
+        Mode::NewKind { title, kind } => {
+            let kinds = &app.folder.config.kinds;
+            let area = popup(frame.area(), 40, kinds.len() as u16 + 2);
+            frame.render_widget(Clear, area);
+            let items: Vec<ListItem> = kinds.iter().map(|k| ListItem::new(k.as_str())).collect();
+            let mut state = ListState::default().with_selected(Some(*kind));
+            frame.render_stateful_widget(
+                List::new(items)
+                    .highlight_style(Style::new().reversed())
+                    .block(Block::bordered().title(format!(" Kind for “{title}” "))),
+                area,
+                &mut state,
+            );
+        }
+        Mode::SetStatus { pick } => {
+            let statuses = &app.folder.config.statuses;
+            let area = popup(frame.area(), 30, statuses.len() as u16 + 2);
+            frame.render_widget(Clear, area);
+            let items: Vec<ListItem> = statuses
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    ListItem::new(Line::from(vec![
+                        Span::raw(format!("{} ", i + 1)).dark_gray(),
+                        Span::styled(s.clone(), status_style(app, Some(s))),
+                    ]))
+                })
+                .collect();
+            let mut state = ListState::default().with_selected(Some(*pick));
+            let id = app.selected().map(|t| t.id.clone()).unwrap_or_default();
+            frame.render_stateful_widget(
+                List::new(items)
+                    .highlight_style(Style::new().reversed())
+                    .block(Block::bordered().title(format!(" Status of {id} "))),
+                area,
+                &mut state,
+            );
+        }
+        Mode::Normal | Mode::Search => {}
+    }
+}
+
+fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
+    let id_w = app
+        .shown
+        .iter()
+        .map(|&i| app.tickets[i].id.len())
+        .max()
+        .unwrap_or(0);
+    let status_w = app
+        .shown
+        .iter()
+        .map(|&i| app.tickets[i].status.as_deref().unwrap_or("-").len())
+        .max()
+        .unwrap_or(0);
+    // Room for the title: the width less the name, status, spaces and border.
+    let room = (area.width as usize).saturating_sub(id_w + status_w + 3);
+    let items: Vec<ListItem> = app
+        .shown
+        .iter()
+        .map(|&i| {
+            let t = &app.tickets[i];
+            let status = t.status.as_deref();
+            ListItem::new(Line::from(vec![
+                Span::raw(format!("{:id_w$} ", t.id)).bold(),
+                Span::styled(
+                    format!("{:status_w$} ", status.unwrap_or("-")),
+                    status_style(app, status),
+                ),
+                Span::raw(ellipsis(&t.title, room)),
+            ]))
+        })
+        .collect();
+    let mut filters = vec![match &app.statuses {
+        Statuses::Open => "open".to_owned(),
+        Statuses::All => "all".to_owned(),
+        Statuses::Only(s) => s.clone(),
+    }];
+    if let Some(k) = &app.kind {
+        filters.push(k.clone());
+    }
+    if !app.query.is_empty() || app.mode == Mode::Search {
+        filters.push(format!("/{}", app.query));
+    }
+    let title = format!(
+        " {} · {} of {} ",
+        filters.join(" · "),
+        app.shown.len(),
+        app.tickets.len()
+    );
+    let list = List::new(items)
+        .block(Block::new().borders(Borders::RIGHT).title(title))
+        .highlight_style(Style::new().reversed());
+    frame.render_stateful_widget(list, area, &mut app.list);
+}
+
+fn draw_detail(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(t) = app.selected() else {
+        frame.render_widget(Paragraph::new("No tickets match.").dark_gray(), area);
+        return;
+    };
+    let mut lines = vec![
+        Line::from(t.title.clone()).bold(),
+        Line::from(vec![
+            Span::raw(t.id.clone()),
+            Span::raw(" · ").dark_gray(),
+            Span::styled(
+                t.status.clone().unwrap_or("no status".into()),
+                status_style(app, t.status.as_deref()),
+            ),
+            Span::raw(" · ").dark_gray(),
+            Span::raw(t.kind.clone().unwrap_or("no kind".into())),
+            Span::raw(
+                t.created
+                    .as_deref()
+                    .map(|c| format!(" · {}", c.get(..10).unwrap_or(c)))
+                    .unwrap_or_default(),
+            )
+            .dark_gray(),
+        ]),
+        Line::default(),
+    ];
+    lines.extend(body_lines(&app.detail));
+    let para = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((app.scroll, 0))
+        .block(
+            Block::new()
+                .borders(Borders::NONE)
+                .padding(ratatui::widgets::Padding::horizontal(1)),
+        );
+    frame.render_widget(para, area);
+}
+
+/// A note's body as styled lines: headings bold, code dim, links coloured.
+fn body_lines(text: &str) -> Vec<Line<'static>> {
+    let body = match text
+        .strip_prefix("---\n")
+        .and_then(|r| r.find("\n---").map(|e| &r[e + 4..]))
+    {
+        Some(rest) => rest.split_once('\n').map_or("", |(_, b)| b),
+        None => text,
+    };
+    let mut out = Vec::new();
+    let mut code = false;
+    for line in body.trim_start_matches('\n').lines() {
+        if line.starts_with("```") {
+            code = !code;
+            out.push(Line::from(line.to_owned()).dark_gray());
+            continue;
+        }
+        if code {
+            out.push(Line::from(line.to_owned()).style(Style::new().fg(Color::Cyan)));
+        } else if line.starts_with('#') {
+            out.push(
+                Line::from(line.trim_start_matches('#').trim().to_owned())
+                    .bold()
+                    .underlined(),
+            );
+        } else {
+            out.push(Line::from(inline_spans(line)));
+        }
+    }
+    out
+}
+
+/// `[[links]]` and `code` within a line.
+fn inline_spans(line: &str) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut rest = line;
+    while !rest.is_empty() {
+        let link = rest.find("[[");
+        let tick = rest.find('`');
+        let (at, is_link) = match (link, tick) {
+            (Some(l), Some(t)) if t < l => (t, false),
+            (Some(l), _) => (l, true),
+            (None, Some(t)) => (t, false),
+            (None, None) => break,
+        };
+        let (open, close) = if is_link { ("[[", "]]") } else { ("`", "`") };
+        let Some(end) = rest[at + open.len()..].find(close) else {
+            break;
+        };
+        spans.push(Span::raw(rest[..at].to_owned()));
+        let inner = &rest[at + open.len()..at + open.len() + end];
+        spans.push(if is_link {
+            Span::raw(inner.split('|').next_back().unwrap_or(inner).to_owned())
+                .fg(Color::Blue)
+                .underlined()
+        } else {
+            Span::raw(inner.to_owned()).fg(Color::Cyan)
+        });
+        rest = &rest[at + open.len() + end + close.len()..];
+    }
+    spans.push(Span::raw(rest.to_owned()));
+    spans
+}
+
+fn draw_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let line = match (&app.message, &app.mode) {
+        (Some(m), _) => Line::from(m.clone()).yellow(),
+        (None, Mode::Search) => Line::from("type to search · Enter keep · Esc clear").dark_gray(),
+        (None, _) => Line::from(
+            "j/k move · / search · f status · t kind · s status · u undo · n new · e edit · o Obsidian · ? help · q quit",
+        )
+        .dark_gray(),
+    };
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    let fitted = ellipsis(&text, area.width as usize);
+    frame.render_widget(Paragraph::new(Line::from(fitted).style(line.style)), area);
+}
+
+/// `text` cut to `width` characters, ending in … if it was cut.
+fn ellipsis(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut out: String = text.chars().take(width - 1).collect();
+    out.truncate(out.trim_end().len());
+    out.push('…');
+    out
+}
+
+fn draw_help(frame: &mut Frame) {
+    let keys = [
+        ("j k ↓ ↑", "move"),
+        ("g G", "first, last"),
+        ("J K PgDn PgUp ^d ^u", "scroll the ticket"),
+        ("/", "search names, titles and text"),
+        ("f", "filter by status: open, all, then each"),
+        ("t", "filter by kind"),
+        ("s", "pick a status (1–9 or Enter)"),
+        ("] [", "next or previous status"),
+        ("u", "undo the last status change"),
+        ("n", "new ticket"),
+        ("e Enter", "edit in $EDITOR"),
+        ("o", "open in Obsidian"),
+        ("r", "reload (changes show by themselves)"),
+        ("q Esc", "quit"),
+    ];
+    let lines: Vec<Line> = keys
+        .iter()
+        .map(|(k, what)| {
+            Line::from(vec![
+                Span::raw(format!("{k:>20}  ")).bold(),
+                Span::raw(*what),
+            ])
+        })
+        .collect();
+    let area = popup(frame.area(), 64, lines.len() as u16 + 2);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title(" Keys ")),
+        area,
+    );
+}
+
+fn popup(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 3,
+        width,
+        height,
+    }
+}
+
+/// Runs the viewer until the user quits.
+pub fn run(folder: Folder) -> anyhow::Result<()> {
+    let mut app = App::new(folder)?;
+    let mut terminal = ratatui::init();
+    let result = (|| -> anyhow::Result<()> {
+        loop {
+            terminal.draw(|f| draw(f, &mut app))?;
+            if !event::poll(Duration::from_millis(500))? {
+                app.reload_if_changed()?;
+                continue;
+            }
+            let Event::Key(key) = event::read()? else {
+                continue;
+            };
+            match app.key(key, &mut crate::id::draw) {
+                Action::None => {}
+                Action::Quit => return Ok(()),
+                Action::Edit(path) => {
+                    ratatui::restore();
+                    let status = edit(&path);
+                    terminal = ratatui::init();
+                    terminal.clear()?;
+                    if let Err(e) = status {
+                        app.message = Some(format!("{e:#}"));
+                    }
+                    app.reload()?;
+                }
+                Action::Obsidian(path) => {
+                    if let Err(e) = open_in_obsidian(&path) {
+                        app.message = Some(format!("{e:#}"));
+                    }
+                }
+            }
+        }
+    })();
+    ratatui::restore();
+    result
+}
+
+fn edit(path: &Path) -> anyhow::Result<()> {
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".into());
+    let mut words = editor.split_whitespace();
+    let program = words.next().unwrap_or("vi");
+    let status = std::process::Command::new(program)
+        .args(words)
+        .arg(path)
+        .status()?;
+    if !status.success() {
+        anyhow::bail!("{editor} exited with {status}");
+    }
+    Ok(())
+}
+
+fn open_in_obsidian(path: &Path) -> anyhow::Result<()> {
+    let url = obsidian_url(path);
+    let status = std::process::Command::new("open").arg(&url).status()?;
+    if !status.success() {
+        anyhow::bail!("couldn't open {url}");
+    }
+    Ok(())
+}
+
+/// An `obsidian://` link that opens the note at `path`.
+fn obsidian_url(path: &Path) -> String {
+    let mut out = String::from("obsidian://open?path=");
+    for b in path.to_string_lossy().bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::fs;
+
+    fn app() -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::starter("DCV");
+        fs::write(
+            dir.path().join(crate::config::FILE),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        let note = |name: &str, status: &str, kind: &str, created: &str, body: &str| {
+            fs::write(
+                dir.path().join(format!("{name}.md")),
+                format!(
+                    "---\nid: {}\nstatus: {status}\nkind: {kind}\ncreated: {created}\n---\n{body}",
+                    name.split(' ').next().unwrap()
+                ),
+            )
+            .unwrap();
+        };
+        note(
+            "DCV-kkkk Alpha",
+            "todo",
+            "bug",
+            "2026-12-01T00:00:00Z",
+            "About alpha.\n\n## Related\n\n- [[dcv]]\n",
+        );
+        note(
+            "DCV-llll Beta",
+            "doing",
+            "feature",
+            "2026-12-02T00:00:00Z",
+            "Uses `code`.\n",
+        );
+        note(
+            "DCV-mmmm Gamma",
+            "done",
+            "bug",
+            "2026-12-03T00:00:00Z",
+            "Finished.\n",
+        );
+        let app = App::new(Folder::open(dir.path()).unwrap()).unwrap();
+        (dir, app)
+    }
+
+    fn press(app: &mut App, keys: &str) -> Action {
+        let mut last = Action::None;
+        for c in keys.chars() {
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                '\x1b' => KeyCode::Esc,
+                c => KeyCode::Char(c),
+            };
+            last = app.key(KeyEvent::new(code, KeyModifiers::NONE), &mut || {
+                "zzzz".to_string()
+            });
+        }
+        last
+    }
+
+    fn screen(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn ids(app: &App) -> Vec<String> {
+        app.shown
+            .iter()
+            .map(|&i| app.tickets[i].id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn open_tickets_are_listed_and_the_first_is_shown() {
+        let (_d, mut app) = app();
+        assert_eq!(ids(&app), ["DCV-kkkk", "DCV-llll"]);
+        let s = screen(&mut app);
+        assert!(s.contains("open · 2 of 3"), "{s}");
+        assert!(s.contains("DCV-kkkk todo  Alpha"), "{s}");
+        assert!(s.contains("DCV-kkkk · todo · bug · 2026-12-01"), "{s}");
+        assert!(s.contains("About alpha."), "{s}");
+        assert!(!s.contains("status: todo"), "front matter is hidden: {s}");
+    }
+
+    #[test]
+    fn keys_move_filter_and_search() {
+        let (_d, mut app) = app();
+        press(&mut app, "j");
+        assert_eq!(app.selected().unwrap().id, "DCV-llll");
+        press(&mut app, "f");
+        assert_eq!(ids(&app), ["DCV-kkkk", "DCV-llll", "DCV-mmmm"]);
+        // Each status in turn: draft has none, then todo.
+        press(&mut app, "ff");
+        assert_eq!(ids(&app), ["DCV-kkkk"]);
+        press(&mut app, "f");
+        assert_eq!(ids(&app), ["DCV-llll"]);
+        press(&mut app, "f");
+        assert_eq!(ids(&app), ["DCV-mmmm"]);
+        press(&mut app, "f");
+        assert_eq!(app.statuses, Statuses::Open);
+        press(&mut app, "t");
+        assert_eq!(ids(&app), ["DCV-kkkk"]);
+        press(&mut app, "ttt");
+        assert_eq!(app.kind, None);
+        press(&mut app, "/bet\n");
+        assert_eq!(ids(&app), ["DCV-llll"]);
+        assert!(screen(&mut app).contains("/bet"));
+        press(&mut app, "/\x1b");
+        assert_eq!(ids(&app).len(), 2);
+    }
+
+    #[test]
+    fn s_moves_the_status_on_and_writes_it() {
+        let (_d, mut app) = app();
+        press(&mut app, "]");
+        let t = app.selected().unwrap();
+        assert_eq!(
+            (t.id.as_str(), t.status.as_deref()),
+            ("DCV-kkkk", Some("doing"))
+        );
+        let text = fs::read_to_string(&t.path).unwrap();
+        assert!(text.contains("status: doing\n"));
+        assert!(screen(&mut app).contains("DCV-kkkk is doing"));
+        // Done hides it from the open list, and the selection moves on.
+        press(&mut app, "]");
+        assert_eq!(ids(&app), ["DCV-llll"]);
+        // All tickets, by status then age: Beta (doing), Alpha and Gamma (done).
+        press(&mut app, "fj");
+        assert_eq!(app.selected().unwrap().id, "DCV-kkkk");
+        press(&mut app, "[");
+        assert_eq!(
+            app.folder.find("kkkk").unwrap().status.as_deref(),
+            Some("doing")
+        );
+    }
+
+    #[test]
+    fn u_takes_back_status_changes_newest_first() {
+        let (_d, mut app) = app();
+        // Alpha todo -> doing -> done, which hides it from the open list.
+        press(&mut app, "]]");
+        assert_eq!(ids(&app), ["DCV-llll"]);
+        press(&mut app, "u");
+        assert_eq!(
+            app.folder.find("kkkk").unwrap().status.as_deref(),
+            Some("doing")
+        );
+        // It's back in the list and selected.
+        assert_eq!(app.selected().unwrap().id, "DCV-kkkk");
+        assert!(screen(&mut app).contains("DCV-kkkk is doing again"));
+        press(&mut app, "u");
+        assert_eq!(
+            app.folder.find("kkkk").unwrap().status.as_deref(),
+            Some("todo")
+        );
+        press(&mut app, "u");
+        assert!(screen(&mut app).contains("nothing to undo"));
+    }
+
+    #[test]
+    fn u_leaves_a_ticket_alone_if_it_changed_since() {
+        let (_d, mut app) = app();
+        press(&mut app, "]");
+        // Someone else moves it on before the undo.
+        app.folder
+            .set("kkkk", &[("status".into(), "done".into())])
+            .unwrap();
+        press(&mut app, "u");
+        assert_eq!(
+            app.folder.find("kkkk").unwrap().status.as_deref(),
+            Some("done")
+        );
+        assert!(screen(&mut app).contains("is done now, not doing"));
+    }
+
+    #[test]
+    fn undo_shows_the_ticket_even_when_filters_would_hide_it() {
+        let (_d, mut app) = app();
+        // Beta: doing -> done.
+        press(&mut app, "j]");
+        // Filter to done only: open, all, draft, todo, doing, done.
+        press(&mut app, "fffff");
+        assert_eq!(app.statuses, Statuses::Only("done".into()));
+        assert_eq!(ids(&app), ["DCV-llll", "DCV-mmmm"]);
+        // Undo makes Beta doing again, which the filter hides, so the
+        // filter widens to show it, selected.
+        press(&mut app, "u");
+        assert_eq!(app.statuses, Statuses::All);
+        assert_eq!(app.selected().unwrap().id, "DCV-llll");
+        assert_eq!(app.selected().unwrap().status.as_deref(), Some("doing"));
+    }
+
+    #[test]
+    fn s_picks_a_status_and_esc_changes_nothing() {
+        let (_d, mut app) = app();
+        press(&mut app, "s");
+        let s = screen(&mut app);
+        assert!(s.contains("Status of DCV-kkkk"), "{s}");
+        assert!(s.contains("4 done"), "{s}");
+        press(&mut app, "\x1b");
+        assert_eq!(
+            app.folder.find("kkkk").unwrap().status.as_deref(),
+            Some("todo")
+        );
+        // Moving down from todo and Enter picks doing.
+        press(&mut app, "sj\n");
+        assert_eq!(
+            app.folder.find("kkkk").unwrap().status.as_deref(),
+            Some("doing")
+        );
+        // A number picks straight away.
+        press(&mut app, "s1");
+        assert_eq!(
+            app.folder.find("kkkk").unwrap().status.as_deref(),
+            Some("draft")
+        );
+        // Picking the status it has already writes nothing and leaves no undo.
+        press(&mut app, "s\n");
+        assert!(screen(&mut app).contains("DCV-kkkk is already draft"));
+        press(&mut app, "uu");
+        assert_eq!(
+            app.folder.find("kkkk").unwrap().status.as_deref(),
+            Some("todo")
+        );
+    }
+
+    #[test]
+    fn search_finds_words_in_a_tickets_text() {
+        let (_d, mut app) = app();
+        press(&mut app, "/about alpha\n");
+        assert_eq!(ids(&app), ["DCV-kkkk"]);
+        press(&mut app, "/`CODE`\n");
+        assert_eq!(ids(&app), ["DCV-llll"]);
+    }
+
+    #[test]
+    fn long_titles_end_in_an_ellipsis() {
+        assert_eq!(ellipsis("A short one", 20), "A short one");
+        assert_eq!(ellipsis("A rather long title", 10), "A rather…");
+        assert_eq!(ellipsis("anything", 0), "");
+        let (dir, mut app) = app();
+        fs::write(
+            dir.path().join("DCV-nnnn Long.md"),
+            format!(
+                "---\nid: DCV-nnnn\nstatus: todo\nkind: bug\ntitle: {}\n---\n",
+                "word ".repeat(30).trim()
+            ),
+        )
+        .unwrap();
+        app.reload().unwrap();
+        let s = screen(&mut app);
+        let row = s.lines().find(|l| l.starts_with("DCV-nnnn")).unwrap();
+        // The title stops short of the column's edge with an ellipsis.
+        let (list, _) = row.split_once('│').unwrap();
+        assert!(list.trim_end().ends_with('…'), "{row}");
+    }
+
+    #[test]
+    fn n_makes_a_ticket_and_opens_it_for_editing() {
+        let (_d, mut app) = app();
+        press(&mut app, "n");
+        assert!(screen(&mut app).contains("New ticket"));
+        let action = press(&mut app, "Delta\nj\n");
+        let t = app.selected().unwrap().clone();
+        assert_eq!(t.id, "DCV-zzzz");
+        assert_eq!(t.kind.as_deref(), Some("feature"));
+        assert_eq!(action, Action::Edit(t.path));
+    }
+
+    #[test]
+    fn changes_on_disk_are_picked_up() {
+        let (dir, mut app) = app();
+        assert!(!app.reload_if_changed().unwrap());
+        fs::write(
+            dir.path().join("DCV-nnnn New.md"),
+            "---\nid: DCV-nnnn\nstatus: todo\nkind: bug\ncreated: 2026-12-04T00:00:00Z\n---\n",
+        )
+        .unwrap();
+        assert!(app.reload_if_changed().unwrap());
+        assert_eq!(ids(&app), ["DCV-kkkk", "DCV-nnnn", "DCV-llll"]);
+        // The selection stays on the same ticket.
+        assert_eq!(app.selected().unwrap().id, "DCV-kkkk");
+    }
+
+    #[test]
+    fn errors_show_in_the_bar_instead_of_quitting() {
+        let (dir, mut app) = app();
+        fs::remove_file(dir.path().join("DCV-kkkk Alpha.md")).unwrap();
+        assert_eq!(press(&mut app, "]"), Action::None);
+        assert!(screen(&mut app).contains("no ticket DCV-kkkk"));
+    }
+
+    #[test]
+    fn obsidian_links_encode_the_path() {
+        assert_eq!(
+            obsidian_url(Path::new("/Users/me/Mobile Documents/DCV-1 A: b.md")),
+            "obsidian://open?path=/Users/me/Mobile%20Documents/DCV-1%20A%3A%20b.md"
+        );
+    }
+
+    #[test]
+    fn links_and_code_are_styled_in_the_body() {
+        let spans = inline_spans("See [[DCV-1 Thing|thing]] and `x`.");
+        let text: Vec<_> = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, ["See ", "thing", " and ", "x", "."]);
+    }
+}

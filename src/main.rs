@@ -1,0 +1,312 @@
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, bail};
+use clap::{Parser, Subcommand};
+use serde_json::json;
+use ticketmaster::config::{self, Config, Folders};
+use ticketmaster::folder::{Fix, Folder, NewTicket, Scope, Ticket};
+use ticketmaster::id;
+
+/// Tickets as markdown notes, safe for several agents at once.
+#[derive(Parser)]
+#[command(name = "tk", version)]
+struct Cli {
+    /// The ticket folder. Default: the nearest folder above here with a
+    /// .tk.toml, or the one `tk use` recorded for this directory.
+    #[arg(long, global = true, env = "TK_DIR")]
+    dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List tickets, open ones unless asked otherwise
+    List {
+        /// Include closed tickets
+        #[arg(long)]
+        all: bool,
+        /// Only tickets with this status (repeatable)
+        #[arg(long)]
+        status: Vec<String>,
+        /// Only tickets of this kind (repeatable)
+        #[arg(long)]
+        kind: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a ticket
+    Show {
+        /// Its name, such as DCV-kqzv, in any case, or just the part after the prefix
+        ticket: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a ticket and print its name and path
+    New {
+        title: String,
+        #[arg(long)]
+        kind: String,
+        /// Default: the folder's new_status
+        #[arg(long)]
+        status: Option<String>,
+        /// A tag to add beside the folder's own (repeatable)
+        #[arg(long)]
+        tag: Vec<String>,
+        /// The ticket's text
+        #[arg(long, conflicts_with = "body_file")]
+        body: Option<String>,
+        /// Read the ticket's text from a file, or `-` for stdin
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set front-matter fields, such as status=done
+    Set {
+        ticket: String,
+        /// FIELD=VALUE pairs; tags takes a comma-separated list
+        #[arg(required = true)]
+        fields: Vec<String>,
+    },
+    /// Report what is wrong in the folder; exits 1 if anything is
+    Doctor {
+        /// Give notes with no id one, and new ids to all but the oldest of
+        /// tickets sharing one, renaming files and links in the folder
+        #[arg(long)]
+        fix: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Move a note from elsewhere into the folder as a ticket
+    Adopt {
+        path: PathBuf,
+        #[arg(long)]
+        kind: Option<String>,
+    },
+    /// Make the current (or --dir) directory a ticket folder
+    Init {
+        /// What ticket names start with, such as DCV
+        #[arg(long)]
+        prefix: String,
+    },
+    /// Record the ticket folder for this repository (or this directory)
+    Use { folder: PathBuf },
+    /// Print the ticket folder tk would use here
+    Dir,
+    /// Print the folder's config
+    Config,
+    /// Browse and change tickets in the terminal
+    Ui,
+    /// Print the instructions for agents
+    Skill,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("tk: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    let cwd = std::env::current_dir()?;
+    let folders_path = Folders::path();
+    let folders = match &folders_path {
+        Some(p) => Folders::read(p)?,
+        None => Folders::default(),
+    };
+    let open = || -> anyhow::Result<Folder> {
+        let dir = config::find_folder(cli.dir.as_deref(), &cwd, &folders)?;
+        Folder::open(&dir)
+    };
+    match cli.command {
+        Command::Skill => print!("{}", include_str!("skill.md")),
+        Command::Ui => ticketmaster::ui::run(open()?)?,
+        Command::Init { prefix } => {
+            let dir = cli.dir.clone().unwrap_or(cwd.clone());
+            let path = dir.join(config::FILE);
+            if path.exists() {
+                bail!("{} already exists", path.display());
+            }
+            std::fs::write(&path, toml::to_string(&Config::starter(&prefix))?)?;
+            Config::read(&dir)?;
+            println!("{}", path.display());
+        }
+        Command::Use { folder } => {
+            let folder = std::fs::canonicalize(&folder)
+                .with_context(|| format!("can't find {}", folder.display()))?;
+            Config::read(&folder)?;
+            let here = config::repo_root(&cwd).unwrap_or(cwd.clone());
+            let Some(path) = folders_path else {
+                bail!("can't find a config directory (no HOME)");
+            };
+            let mut folders = folders;
+            folders.set(here.clone(), folder.clone());
+            folders.write(&path)?;
+            println!("{} uses {}", here.display(), folder.display());
+        }
+        Command::Dir => println!("{}", open()?.dir.display()),
+        Command::Config => print!("{}", toml::to_string(&open()?.config)?),
+        Command::List {
+            all,
+            status,
+            kind,
+            json,
+        } => {
+            let folder = open()?;
+            let scope = if all || !status.is_empty() {
+                Scope::All
+            } else {
+                Scope::Open
+            };
+            let tickets: Vec<Ticket> = folder
+                .list(scope)?
+                .into_iter()
+                .filter(|t| {
+                    status.is_empty() || t.status.as_ref().is_some_and(|s| status.contains(s))
+                })
+                .filter(|t| kind.is_empty() || t.kind.as_ref().is_some_and(|k| kind.contains(k)))
+                .collect();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&tickets)?);
+            } else {
+                print_table(&tickets);
+            }
+        }
+        Command::Show { ticket, json } => {
+            let folder = open()?;
+            let t = folder.find(&ticket)?;
+            let text = std::fs::read_to_string(&t.path)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "ticket": t, "text": text }))?
+                );
+            } else {
+                println!("{}", t.path.display());
+                print!("{text}");
+            }
+        }
+        Command::New {
+            title,
+            kind,
+            status,
+            tag,
+            body,
+            body_file,
+            json,
+        } => {
+            let folder = open()?;
+            let body = match (body, body_file) {
+                (Some(b), _) => b,
+                (None, Some(p)) if p == Path::new("-") => {
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s)?;
+                    s
+                }
+                (None, Some(p)) => std::fs::read_to_string(&p)
+                    .with_context(|| format!("can't read {}", p.display()))?,
+                (None, None) => String::new(),
+            };
+            let t = folder.create(
+                &NewTicket {
+                    title: &title,
+                    kind: &kind,
+                    status: status.as_deref(),
+                    tags: &tag,
+                    body: &body,
+                },
+                &mut id::draw,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&t)?);
+            } else {
+                println!("{} {}", t.id, t.path.display());
+            }
+        }
+        Command::Set { ticket, fields } => {
+            let folder = open()?;
+            let fields = fields
+                .iter()
+                .map(|f| {
+                    f.split_once('=')
+                        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+                        .with_context(|| format!("{f:?} isn't FIELD=VALUE"))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let set = folder.set(&ticket, &fields)?;
+            for c in &set.changes {
+                let from = c.from.as_deref().unwrap_or("(none)");
+                println!("{} {}: {from} → {}", set.ticket.id, c.field, c.to);
+            }
+        }
+        Command::Doctor { fix, json } => {
+            let folder = open()?;
+            let fix = if fix { Fix::Apply } else { Fix::Report };
+            let renamed = match fix {
+                Fix::Apply => folder.fix(&mut id::draw)?,
+                Fix::Report => vec![],
+            };
+            let problems = folder.problems()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &json!({ "renamed": renamed, "problems": problems })
+                    )?
+                );
+            } else {
+                for r in &renamed {
+                    println!(
+                        "renamed {} to {}",
+                        r.from.file_name().unwrap_or_default().to_string_lossy(),
+                        r.to.file_name().unwrap_or_default().to_string_lossy()
+                    );
+                }
+                if !renamed.is_empty() {
+                    println!(
+                        "Links in the folder were updated; links from notes elsewhere were not."
+                    );
+                }
+                for p in &problems {
+                    println!("{p}");
+                }
+                if problems.is_empty() && renamed.is_empty() {
+                    println!("All well.");
+                }
+            }
+            if !problems.is_empty() {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        Command::Adopt { path, kind } => {
+            let folder = open()?;
+            let t = folder.adopt(&path, kind.as_deref(), &mut id::draw)?;
+            println!("{} {}", t.id, t.path.display());
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_table(tickets: &[Ticket]) {
+    let w = |f: &dyn Fn(&Ticket) -> usize| tickets.iter().map(f).max().unwrap_or(0);
+    let id_w = w(&|t| t.id.len());
+    let status_w = w(&|t| t.status.as_deref().unwrap_or("-").len());
+    let kind_w = w(&|t| t.kind.as_deref().unwrap_or("-").len());
+    for t in tickets {
+        println!(
+            "{:id_w$}  {:status_w$}  {:kind_w$}  {}",
+            t.id,
+            t.status.as_deref().unwrap_or("-"),
+            t.kind.as_deref().unwrap_or("-"),
+            t.title
+        );
+    }
+}

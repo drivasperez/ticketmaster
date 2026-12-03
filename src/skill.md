@@ -1,0 +1,39 @@
+# Tickets with tk
+
+Tickets are markdown notes in a folder, one per ticket, named like
+`DCV-kqzv Title.md`. Use `tk` to create and change them rather than writing
+the files yourself: it hands out ids so two agents never pick the same one,
+and it refuses statuses and kinds the folder doesn't allow.
+
+tk finds the folder from `--dir`, `TK_DIR`, a `.tk.toml` above the current
+directory, or the folder recorded for this directory with `tk use`. `tk dir`
+prints which one it found. If it finds none, ask the user where the tickets
+live; don't guess.
+
+## Commands
+
+```sh
+tk list                         # open tickets; --all, --status S, --kind K, --json
+tk show DCV-kqzv                # print a ticket (any case; `kqzv` works too)
+tk new "Title" --kind bug --body-file - <<'MD'
+What is wrong, why it matters, and how we'll know it's fixed.
+MD
+tk set DCV-kqzv status=doing    # any front-matter field; status and kind are checked
+tk doctor                       # report duplicate ids, notes with no id, bad statuses, broken links
+tk config                       # the folder's prefix, statuses and kinds
+```
+
+`tk new` prints the new ticket's name and path. Name tickets by that name
+in prose, commits and views, such as `DCV-kqzv`. Names never change, so
+they are safe to quote.
+
+## Conventions
+
+- Write the body as prose for a person to read: what is wrong or wanted,
+  why, and how to test it. Add `--tag ai-written` when you wrote it.
+- Don't edit `id` or `created`. To change a ticket's prose, edit its file
+  directly; tk only manages the front matter.
+- Only the agent that implements a ticket marks it done, unless the user
+  says otherwise.
+- `tk doctor --fix` renames notes, which rewrites links to them. Run it only
+  when the user asks.

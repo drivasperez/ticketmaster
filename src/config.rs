@@ -1,0 +1,249 @@
+//! A ticket folder's rules, kept beside its tickets in `.tk.toml`, and how
+//! tk finds the folder in the first place.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+
+pub const FILE: &str = ".tk.toml";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// What every ticket's name starts with, such as `DCV`.
+    pub prefix: String,
+    /// The statuses a ticket may have, in the order lists sort them.
+    pub statuses: Vec<String>,
+    /// The statuses that count as closed, left out of `tk list` by default.
+    #[serde(default = "default_closed")]
+    pub closed: Vec<String>,
+    /// The status a new ticket gets when none is given.
+    pub new_status: String,
+    /// The kinds a ticket may have.
+    pub kinds: Vec<String>,
+    /// Tags every ticket gets when it is created or adopted.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Text put at the end of every new ticket, such as a Related section.
+    #[serde(default)]
+    pub footer: Option<String>,
+}
+
+fn default_closed() -> Vec<String> {
+    vec!["done".into()]
+}
+
+impl Config {
+    /// A starting point for `tk init`.
+    pub fn starter(prefix: &str) -> Config {
+        Config {
+            prefix: prefix.to_owned(),
+            statuses: ["draft", "todo", "doing", "done"]
+                .map(String::from)
+                .to_vec(),
+            closed: default_closed(),
+            new_status: "todo".into(),
+            kinds: ["bug", "feature", "design"].map(String::from).to_vec(),
+            tags: vec![],
+            footer: None,
+        }
+    }
+
+    pub fn read(dir: &Path) -> anyhow::Result<Config> {
+        let path = dir.join(FILE);
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("can't read {}", path.display()))?;
+        let config: Config = toml::from_str(&text)
+            .with_context(|| format!("can't understand {}", path.display()))?;
+        config
+            .validate()
+            .with_context(|| format!("in {}", path.display()))?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.prefix.is_empty() || !self.prefix.chars().all(|c| c.is_ascii_alphanumeric()) {
+            bail!("the prefix must be letters and digits, such as DCV");
+        }
+        if !self.statuses.contains(&self.new_status) {
+            bail!("new_status {:?} isn't one of the statuses", self.new_status);
+        }
+        if let Some(c) = self.closed.iter().find(|c| !self.statuses.contains(c)) {
+            bail!("closed status {c:?} isn't one of the statuses");
+        }
+        if self.kinds.is_empty() {
+            bail!("there must be at least one kind");
+        }
+        Ok(())
+    }
+
+    pub fn check_status(&self, status: &str) -> anyhow::Result<()> {
+        if !self.statuses.iter().any(|s| s == status) {
+            bail!(
+                "{status:?} isn't a status here. Use one of: {}",
+                self.statuses.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    pub fn check_kind(&self, kind: &str) -> anyhow::Result<()> {
+        if !self.kinds.iter().any(|k| k == kind) {
+            bail!(
+                "{kind:?} isn't a kind here. Use one of: {}",
+                self.kinds.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    pub fn is_closed(&self, status: Option<&str>) -> bool {
+        status.is_some_and(|s| self.closed.iter().any(|c| c == s))
+    }
+
+    /// Where a status sorts; unknown and missing ones go last.
+    pub fn status_rank(&self, status: Option<&str>) -> usize {
+        status
+            .and_then(|s| self.statuses.iter().position(|x| x == s))
+            .unwrap_or(self.statuses.len())
+    }
+}
+
+/// The user's map from directories (such as a repository) to the ticket
+/// folder that serves them, kept in `~/.config/tk/folders.toml`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Folders {
+    #[serde(default, rename = "folder")]
+    pub folders: Vec<FolderFor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderFor {
+    /// A directory; the folder serves it and everything below it.
+    #[serde(rename = "for")]
+    pub for_dir: PathBuf,
+    /// The ticket folder.
+    pub dir: PathBuf,
+}
+
+impl Folders {
+    pub fn path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        Some(base.join("tk").join("folders.toml"))
+    }
+
+    pub fn read(path: &Path) -> anyhow::Result<Folders> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text)
+                .with_context(|| format!("can't understand {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Folders::default()),
+            Err(e) => Err(e).with_context(|| format!("can't read {}", path.display())),
+        }
+    }
+
+    pub fn write(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, toml::to_string(self)?)
+            .with_context(|| format!("can't write {}", path.display()))
+    }
+
+    /// The folder for `dir`: the entry for the deepest directory containing it.
+    pub fn lookup(&self, dir: &Path) -> Option<&Path> {
+        self.folders
+            .iter()
+            .filter(|f| dir.starts_with(&f.for_dir))
+            .max_by_key(|f| f.for_dir.components().count())
+            .map(|f| f.dir.as_path())
+    }
+
+    /// Records that `dir` is served by `folder`, replacing any entry for it.
+    pub fn set(&mut self, dir: PathBuf, folder: PathBuf) {
+        self.folders.retain(|f| f.for_dir != dir);
+        self.folders.push(FolderFor {
+            for_dir: dir,
+            dir: folder,
+        });
+    }
+}
+
+/// The ticket folder to use: the one given, else the nearest directory at
+/// or above `cwd` holding a `.tk.toml`, else the user's map for `cwd`.
+pub fn find_folder(given: Option<&Path>, cwd: &Path, folders: &Folders) -> anyhow::Result<PathBuf> {
+    if let Some(dir) = given {
+        return Ok(dir.to_owned());
+    }
+    if let Some(dir) = cwd.ancestors().find(|d| d.join(FILE).is_file()) {
+        return Ok(dir.to_owned());
+    }
+    if let Some(dir) = folders.lookup(cwd) {
+        return Ok(dir.to_owned());
+    }
+    bail!(
+        "no ticket folder here. Pass --dir, set TK_DIR, run `tk use DIR` to name the folder for this directory, or `tk init` in a new one"
+    )
+}
+
+/// The root of the repository containing `dir`, if any: the nearest
+/// directory with a `.jj` or `.git`.
+pub fn repo_root(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|d| d.join(".jj").exists() || d.join(".git").exists())
+        .map(Path::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_config_is_read_and_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(FILE),
+            "prefix = \"DCV\"\nstatuses = [\"todo\", \"done\"]\nnew_status = \"todo\"\nkinds = [\"bug\"]\n",
+        )
+        .unwrap();
+        let config = Config::read(dir.path()).unwrap();
+        assert_eq!(config.closed, ["done"]);
+        assert!(
+            config
+                .check_status("doing")
+                .unwrap_err()
+                .to_string()
+                .contains("todo, done")
+        );
+        assert!(config.check_kind("bug").is_ok());
+
+        std::fs::write(
+            dir.path().join(FILE),
+            "prefix = \"DCV\"\nstatuses = [\"todo\"]\nnew_status = \"open\"\nkinds = [\"bug\"]\n",
+        )
+        .unwrap();
+        let err = format!("{:#}", Config::read(dir.path()).unwrap_err());
+        assert!(err.contains("new_status \"open\""), "{err}");
+    }
+
+    #[test]
+    fn the_folder_is_given_found_above_or_looked_up() {
+        let root = tempfile::tempdir().unwrap();
+        let tickets = root.path().join("tickets");
+        let deep = tickets.join("a/b");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(tickets.join(FILE), "").unwrap();
+        let none = Folders::default();
+        assert_eq!(find_folder(None, &deep, &none).unwrap(), tickets);
+        assert_eq!(find_folder(Some(&deep), &deep, &none).unwrap(), deep);
+
+        let repo = root.path().join("repo/src");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(find_folder(None, &repo, &none).is_err());
+        let mut folders = Folders::default();
+        folders.set(root.path().join("repo"), tickets.clone());
+        assert_eq!(find_folder(None, &repo, &folders).unwrap(), tickets);
+    }
+}
