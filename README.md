@@ -174,3 +174,7 @@ show no selection, so the keys that act on one ticket (`s`, `p`, `[`, `]`,
 caught mid-sync or that isn't UTF-8, is left out and named in the bar rather
 than stopping the viewer, and every command skips it the same way while
 `tk doctor` reports it.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

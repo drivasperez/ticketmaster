@@ -3,7 +3,7 @@ name = "ticketmaster"
 description = "Tickets as markdown notes, safe for several agents at once"
 version = "0.1.0"
 edition = "2024"
-license = "MPL-2.0"
+license = "MIT"
 repository = "https://github.com/drivasperez/ticketmaster"
 homepage = "https://ticketmaster.drpz.xyz"
 
