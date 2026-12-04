@@ -11,12 +11,13 @@ use std::time::{Duration, SystemTime};
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
 use crate::folder::{Draw, Folder, NewTicket, Ticket, Unreadable};
 use crate::recent::{self, Clock, Fade};
@@ -66,12 +67,14 @@ enum PriorityColumn {
     Hidden,
 }
 
-/// Where the last draw put the list and the ticket, for the mouse. Both are
+/// Where the last draw put the list and the ticket, for the mouse. All are
 /// empty on the board and who views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Panes {
     list: Rect,
     detail: Rect,
+    /// The ticket's text, inside the pane's padding.
+    text: Rect,
 }
 
 /// How many lines a notch of the wheel scrolls the ticket.
@@ -124,8 +127,9 @@ pub enum Action {
     Quit,
     /// Open the note in the user's editor.
     Edit(PathBuf),
-    /// Open the note in Obsidian.
-    Obsidian(PathBuf),
+    /// Open a URL with the system's opener: an `obsidian://` link in
+    /// Obsidian, a web address in the browser.
+    Open(String),
 }
 
 pub struct App {
@@ -183,6 +187,14 @@ pub struct App {
     scroll_max: u16,
     /// How far the help can scroll at the last draw's size.
     help_max: u16,
+    /// The link in the ticket's text that Tab marked, which Enter follows.
+    focus: Option<usize>,
+    /// Whether the next draw scrolls the marked link into view.
+    reveal: bool,
+    /// Where the last draw put the ticket's links, for a click.
+    hits: Vec<Hit>,
+    /// The tickets links were followed from, latest last, for Backspace.
+    back: Vec<String>,
 }
 
 /// A status change made in the viewer.
@@ -232,6 +244,10 @@ impl App {
             panes: Panes::default(),
             scroll_max: u16::MAX,
             help_max: 0,
+            focus: None,
+            reveal: false,
+            hits: vec![],
+            back: vec![],
         };
         app.reload()?;
         // The first read finds every ticket; none of them is a change.
@@ -399,6 +415,7 @@ impl App {
         self.list.select(at);
         if changed {
             self.scroll = 0;
+            self.focus = None;
         }
         self.detail = self
             .selected()
@@ -751,22 +768,151 @@ impl App {
     /// Handles the mouse. The wheel scrolls whichever pane the pointer is
     /// over, as the last draw laid them out: over the list it moves the
     /// selection, over the ticket it scrolls the text and keeps the
-    /// selection. Pickers and help ignore it.
-    pub fn mouse(&mut self, event: MouseEvent) {
+    /// selection. A left click on a link in the ticket follows it. Pickers
+    /// and help ignore the mouse.
+    pub fn mouse(&mut self, event: MouseEvent) -> Action {
         if !matches!(self.mode, Mode::Normal | Mode::Search) {
-            return;
+            return Action::None;
         }
+        let at = ratatui::layout::Position::new(event.column, event.row);
         let by: i32 = match event.kind {
             MouseEventKind::ScrollDown => 1,
             MouseEventKind::ScrollUp => -1,
-            _ => return,
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(link) = self.link_at(at) else {
+                    return Action::None;
+                };
+                self.message = None;
+                self.mode = Mode::Normal;
+                return match self.follow(link) {
+                    Ok(action) => action,
+                    Err(e) => {
+                        self.message = Some(format!("{e:#}"));
+                        Action::None
+                    }
+                };
+            }
+            _ => return Action::None,
         };
-        let at = ratatui::layout::Position::new(event.column, event.row);
         if self.panes.list.contains(at) {
             self.step(by as isize);
         } else if self.panes.detail.contains(at) {
             self.scroll_by(by * WHEEL_LINES);
         }
+        Action::None
+    }
+
+    /// The link the last draw put at a point on the screen, if any.
+    fn link_at(&self, at: ratatui::layout::Position) -> Option<usize> {
+        let text = self.panes.text;
+        if !text.contains(at) {
+            return None;
+        }
+        let row = usize::from(at.y - text.y) + usize::from(self.scroll);
+        let x = at.x - text.x;
+        self.hits
+            .iter()
+            .find(|h| h.row == row && (h.x..h.x + h.width).contains(&x))
+            .map(|h| h.link)
+    }
+
+    /// The ticket a wiki link's target names, as an index into `tickets`:
+    /// the ticket whose note it names, in any case, or else whose name is
+    /// its first word, so `[[DCV-kqzv]]` finds DCV-kqzv whatever its title.
+    fn ticket_named(&self, target: &str) -> Option<usize> {
+        let target = target.trim().to_lowercase();
+        self.tickets
+            .iter()
+            .position(|t| {
+                t.path
+                    .file_stem()
+                    .is_some_and(|s| s.to_string_lossy().to_lowercase() == target)
+            })
+            .or_else(|| {
+                let first = target.split_whitespace().next()?;
+                self.tickets
+                    .iter()
+                    .position(|t| t.id.eq_ignore_ascii_case(first))
+            })
+    }
+
+    /// Follows the selected ticket's link numbered `link`: to the ticket it
+    /// names, here, or else to the vault's note in Obsidian, or to a web
+    /// address in the browser.
+    fn follow(&mut self, link: usize) -> anyhow::Result<Action> {
+        let (_, links) = self.ticket_text();
+        let Some(target) = links.into_iter().nth(link) else {
+            return Ok(Action::None);
+        };
+        let name = match target {
+            Target::Url(url) => return Ok(Action::Open(url)),
+            Target::Note(name) => name,
+        };
+        if let Some(i) = self.ticket_named(&name) {
+            let id = self.tickets[i].id.clone();
+            if let Some(from) = self.selected().map(|t| t.id.clone())
+                && from != id
+            {
+                self.back.push(from);
+            }
+            self.show(&id);
+            return Ok(Action::None);
+        }
+        let Some(vault) = vault_of(&self.folder.dir) else {
+            anyhow::bail!(
+                "[[{name}]] isn't a ticket here, and this folder isn't in an Obsidian vault"
+            );
+        };
+        let Some(path) = find_in_vault(&vault, &name) else {
+            anyhow::bail!("[[{name}]] names no note in the vault");
+        };
+        Ok(Action::Open(obsidian_url(&path)))
+    }
+
+    /// Goes back to the ticket the last link followed came from.
+    fn go_back(&mut self) -> anyhow::Result<()> {
+        let Some(id) = self.back.pop() else {
+            anyhow::bail!("nowhere to go back to");
+        };
+        if !self.tickets.iter().any(|t| t.id == id) {
+            anyhow::bail!("{} is gone", self.folder.config.bare(&id));
+        }
+        self.show(&id);
+        Ok(())
+    }
+
+    /// Selects the ticket named `id`, clearing the filters if they hide it.
+    fn show(&mut self, id: &str) {
+        if !self.passes(id) {
+            let closed = self
+                .tickets
+                .iter()
+                .find(|t| t.id == id)
+                .is_some_and(|t| self.folder.config.is_closed(t.status.as_deref()));
+            self.clear_filters(if closed {
+                Statuses::All
+            } else {
+                Statuses::Open
+            });
+        }
+        self.refilter(Some(id));
+    }
+
+    /// Marks the link `by` places on from the marked one, wrapping round,
+    /// and has the next draw scroll it into view.
+    fn mark_link(&mut self, by: isize) -> anyhow::Result<()> {
+        let n = self.ticket_text().1.len() as isize;
+        if n == 0 {
+            anyhow::bail!("no links in this ticket");
+        }
+        let at = match self.focus {
+            Some(f) => (f as isize + by).rem_euclid(n),
+            None if by > 0 => 0,
+            None => n - 1,
+        };
+        self.focus = Some(at as usize);
+        self.reveal = true;
+        Ok(())
     }
 
     /// Scrolls the ticket's text `by` lines, no further than its end as the
@@ -945,7 +1091,11 @@ impl App {
         match key.code {
             // The board and who views show no selection, so the keys that
             // act on the selected ticket are off there.
-            KeyCode::Char('s' | 'p' | ']' | '[' | 'e' | 'o' | 'z') | KeyCode::Enter
+            KeyCode::Char('s' | 'p' | ']' | '[' | 'e' | 'o' | 'z' | '-')
+            | KeyCode::Enter
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Backspace
                 if !ctrl && self.arrange != Arrange::List =>
             {
                 let back = match self.arrange {
@@ -957,6 +1107,14 @@ impl App {
             _ => {}
         }
         match key.code {
+            // Esc first lets go of a marked link.
+            KeyCode::Esc if self.focus.is_some() => self.focus = None,
+            KeyCode::Enter if self.focus.is_some() => {
+                return self.follow(self.focus.unwrap_or_default());
+            }
+            KeyCode::Tab => self.mark_link(1)?,
+            KeyCode::BackTab => self.mark_link(-1)?,
+            KeyCode::Backspace | KeyCode::Char('-') => self.go_back()?,
             KeyCode::Char('q') | KeyCode::Esc => return Ok(Action::Quit),
             KeyCode::Char('b') => self.toggle(Arrange::Board),
             KeyCode::Char('w') => self.toggle(Arrange::Who),
@@ -993,7 +1151,7 @@ impl App {
             }
             KeyCode::Char('o') => {
                 if let Some(t) = self.selected() {
-                    return Ok(Action::Obsidian(t.path.clone()));
+                    return Ok(Action::Open(obsidian_url(&t.path)));
                 }
             }
             _ => {}
@@ -1290,6 +1448,7 @@ fn draw_split(frame: &mut Frame, app: &mut App, main: Rect, split: Split) {
             app.panes = Panes {
                 list: left,
                 detail: right,
+                ..Panes::default()
             };
             draw_list(frame, app, left, &widths, Borders::RIGHT);
             draw_detail(frame, app, right);
@@ -1303,6 +1462,7 @@ fn draw_split(frame: &mut Frame, app: &mut App, main: Rect, split: Split) {
             app.panes = Panes {
                 list: top,
                 detail: bottom,
+                ..Panes::default()
             };
             draw_list(frame, app, top, &widths, Borders::BOTTOM);
             draw_detail(frame, app, bottom);
@@ -1652,139 +1812,545 @@ fn name_spans(shorts: &Shorts, name: &str) -> Vec<Span<'static>> {
 }
 
 fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
-    let Some(t) = app.selected() else {
-        frame.render_widget(Paragraph::new("No tickets match.").dark_gray(), area);
-        return;
-    };
-    let mut lines = vec![
-        Line::from(t.title.clone()).bold(),
-        Line::from(vec![
-            Span::raw(app.shorts.bare(&t.id).to_owned()),
-            Span::raw(" · ").dark_gray(),
-            Span::styled(
-                t.status.clone().unwrap_or("no status".into()),
-                status_style(app, t.status.as_deref()),
-            ),
-            Span::raw(" · ").dark_gray(),
-            Span::raw(
-                t.priority
-                    .as_deref()
-                    .filter(|_| !app.folder.config.priorities.is_empty())
-                    .map(|p| format!("{p} · "))
-                    .unwrap_or_default(),
-            ),
-            Span::raw(t.kind.clone().unwrap_or("no kind".into())),
-            Span::raw(
-                t.created
-                    .as_deref()
-                    .map(|c| format!(" · {}", c.get(..10).unwrap_or(c)))
-                    .unwrap_or_default(),
-            )
-            .dark_gray(),
-            Span::raw(
-                t.assignee
-                    .as_deref()
-                    .map(|a| format!(" @{a}"))
-                    .unwrap_or_default(),
-            )
-            .cyan(),
-        ]),
-    ];
-    // What it waits on, with each blocker's status.
-    if !t.blocked_by.is_empty() {
-        let mut spans = vec![Span::raw("Blocked by ").dark_gray()];
-        for (n, b) in t.blocked_by.iter().enumerate() {
-            if n > 0 {
-                spans.push(Span::raw(", ").dark_gray());
-            }
-            let status = app
-                .tickets
-                .iter()
-                .find(|o| o.id.eq_ignore_ascii_case(b))
-                .map(|o| o.status.clone());
-            spans.push(Span::raw(app.shorts.bare(b).to_owned()));
-            spans.push(match status {
-                Some(s) => Span::styled(
-                    format!(" {}", s.as_deref().unwrap_or("-")),
-                    status_style(app, s.as_deref()),
-                ),
-                None => Span::raw(" missing").red(),
-            });
-        }
-        lines.push(Line::from(spans));
-    }
-    lines.push(Line::default());
-    lines.extend(body_lines(&app.detail));
     let block = Block::new()
         .borders(Borders::NONE)
         .padding(ratatui::widgets::Padding::horizontal(1));
     let inner = block.inner(area);
-    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+    app.panes.text = inner;
+    app.hits.clear();
+    if app.selected().is_none() {
+        frame.render_widget(Paragraph::new("No tickets match.").dark_gray(), area);
+        return;
+    }
+    let (mut lines, links) = app.ticket_text();
+    if app.focus.is_some_and(|f| f >= links.len()) {
+        app.focus = None;
+    }
+    // The marked link shows reversed.
+    for piece in lines.iter_mut().flatten() {
+        if piece.link.is_some() && piece.link == app.focus {
+            piece.style = piece.style.reversed();
+        }
+    }
+    // The same wrap draws the text and finds the link under a click.
+    let wrapped = wrap(&lines, inner.width);
+    let height = usize::from(inner.height);
     // The text scrolls no further than to show its last line at the
     // bottom, whether by the keys or the wheel.
-    let tall = para.line_count(inner.width);
-    app.scroll_max =
-        u16::try_from(tall.saturating_sub(usize::from(inner.height))).unwrap_or(u16::MAX);
+    app.scroll_max = u16::try_from(wrapped.lines.len().saturating_sub(height)).unwrap_or(u16::MAX);
+    // A link just marked is scrolled into view.
+    if std::mem::replace(&mut app.reveal, false)
+        && let Some(row) = app
+            .focus
+            .and_then(|f| wrapped.hits.iter().find(|h| h.link == f))
+            .map(|h| h.row)
+    {
+        let top = usize::from(app.scroll);
+        if row < top {
+            app.scroll = u16::try_from(row).unwrap_or(u16::MAX);
+        } else if row >= top + height {
+            app.scroll = u16::try_from(row + 1 - height).unwrap_or(u16::MAX);
+        }
+    }
     app.scroll = app.scroll.min(app.scroll_max);
-    frame.render_widget(para.scroll((app.scroll, 0)).block(block), area);
+    app.hits = wrapped.hits;
+    frame.render_widget(
+        Paragraph::new(wrapped.lines)
+            .scroll((app.scroll, 0))
+            .block(block),
+        area,
+    );
 }
 
-/// A note's body as styled lines: headings bold, code dim, links coloured.
-fn body_lines(text: &str) -> Vec<Line<'static>> {
+/// Where a link in a ticket's text goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    /// A `[[wiki link]]`: the note it names, without an alias or heading.
+    Note(String),
+    /// A web address, from a markdown link, an autolink or bare in the text.
+    Url(String),
+}
+
+/// A run of a ticket's text in one style, and the link it's part of, as an
+/// index into the ticket's links.
+#[derive(Debug, Clone, PartialEq)]
+struct Piece {
+    text: String,
+    style: Style,
+    link: Option<usize>,
+}
+
+impl Piece {
+    fn new(text: impl Into<String>, style: Style) -> Piece {
+        Piece {
+            text: text.into(),
+            style,
+            link: None,
+        }
+    }
+}
+
+/// Where the last draw put part of a link: `width` cells from column `x`
+/// of the wrapped text's `row`, counting rows from the top of the text, not
+/// of the pane. A link that wraps has a hit on each row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hit {
+    link: usize,
+    row: usize,
+    x: u16,
+    width: u16,
+}
+
+/// A ticket's text wrapped to a width: its lines, and where its links are.
+struct Wrapped {
+    lines: Vec<Line<'static>>,
+    hits: Vec<Hit>,
+}
+
+/// One grapheme of the text, as it goes into a cell.
+struct Cell<'a> {
+    symbol: &'a str,
+    width: usize,
+    style: Style,
+    link: Option<usize>,
+}
+
+/// Wraps `lines` to `width` columns at their spaces, as the ticket pane
+/// shows them, and records the cells each link takes. A line's leading
+/// spaces stay; the spaces where it breaks go. A word wider than the pane
+/// is broken where it reaches the edge.
+fn wrap(lines: &[Vec<Piece>], width: u16) -> Wrapped {
+    let width = usize::from(width.max(1));
+    let spans: Vec<Vec<(Span, Option<usize>)>> = lines
+        .iter()
+        .map(|l| {
+            l.iter()
+                .map(|p| (Span::styled(p.text.as_str(), p.style), p.link))
+                .collect()
+        })
+        .collect();
+    let mut rows: Vec<Vec<Cell>> = Vec::new();
+    for line in &spans {
+        let cells: Vec<Cell> = line
+            .iter()
+            .flat_map(|(span, link)| {
+                span.styled_graphemes(Style::default()).map(|g| Cell {
+                    symbol: g.symbol,
+                    width: Span::raw(g.symbol).width(),
+                    style: g.style,
+                    link: *link,
+                })
+            })
+            .collect();
+        let mut row: Vec<Cell> = Vec::new();
+        let mut used = 0;
+        let mut first = true;
+        let mut cells = cells.into_iter().peekable();
+        while let Some(c) = cells.next() {
+            let space = c.symbol == " ";
+            let mut token = vec![c];
+            while let Some(next) = cells.next_if(|n| (n.symbol == " ") == space) {
+                token.push(next);
+            }
+            let wide: usize = token.iter().map(|c| c.width).sum();
+            if space {
+                // Spaces that start a wrapped row, or don't fit, go.
+                if row.is_empty() && !first {
+                    continue;
+                }
+                for c in token {
+                    if used + c.width <= width {
+                        used += c.width;
+                        row.push(c);
+                    }
+                }
+                continue;
+            }
+            if used + wide > width && !row.is_empty() && wide <= width {
+                while row.last().is_some_and(|c| c.symbol == " ") {
+                    row.pop();
+                }
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+                first = false;
+            }
+            for c in token {
+                if used + c.width > width && !row.is_empty() {
+                    rows.push(std::mem::take(&mut row));
+                    used = 0;
+                    first = false;
+                }
+                used += c.width;
+                row.push(c);
+            }
+        }
+        rows.push(row);
+    }
+    let mut out = Wrapped {
+        lines: Vec::with_capacity(rows.len()),
+        hits: Vec::new(),
+    };
+    for (r, row) in rows.into_iter().enumerate() {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut last: Option<(Style, Option<usize>)> = None;
+        let mut x = 0u16;
+        for c in row {
+            if last == Some((c.style, c.link)) {
+                if let Some(s) = spans.last_mut() {
+                    s.content.to_mut().push_str(c.symbol);
+                }
+            } else {
+                spans.push(Span::styled(c.symbol.to_owned(), c.style));
+            }
+            if let Some(link) = c.link {
+                match out.hits.last_mut() {
+                    Some(h) if h.link == link && h.row == r && h.x + h.width == x => {
+                        h.width += c.width as u16;
+                    }
+                    _ => out.hits.push(Hit {
+                        link,
+                        row: r,
+                        x,
+                        width: c.width as u16,
+                    }),
+                }
+            }
+            last = Some((c.style, c.link));
+            x += c.width as u16;
+        }
+        out.lines.push(Line::from(spans));
+    }
+    out
+}
+
+/// How a link looks: blue and underlined, or for a link to a ticket, in the
+/// colour of its status.
+fn link_style(app: &App, target: &Target) -> Style {
+    let blue = Style::new().fg(Color::Blue).underlined();
+    match target {
+        Target::Note(name) => match app.ticket_named(name) {
+            Some(i) => {
+                let status = status_style(app, app.tickets[i].status.as_deref());
+                blue.patch(status).underlined()
+            }
+            None => blue,
+        },
+        Target::Url(_) => blue,
+    }
+}
+
+impl App {
+    /// The selected ticket's text before wrapping, a line of pieces for
+    /// each line, and the links in it, in order.
+    fn ticket_text(&self) -> (Vec<Vec<Piece>>, Vec<Target>) {
+        let mut links = Vec::new();
+        let Some(t) = self.selected() else {
+            return (Vec::new(), links);
+        };
+        let gray = Style::new().dark_gray();
+        let mut lines = vec![
+            vec![Piece::new(t.title.clone(), Style::new().bold())],
+            vec![
+                Piece::new(self.shorts.bare(&t.id).to_owned(), Style::new()),
+                Piece::new(" · ", gray),
+                Piece::new(
+                    t.status.clone().unwrap_or("no status".into()),
+                    status_style(self, t.status.as_deref()),
+                ),
+                Piece::new(" · ", gray),
+                Piece::new(
+                    t.priority
+                        .as_deref()
+                        .filter(|_| !self.folder.config.priorities.is_empty())
+                        .map(|p| format!("{p} · "))
+                        .unwrap_or_default(),
+                    Style::new(),
+                ),
+                Piece::new(t.kind.clone().unwrap_or("no kind".into()), Style::new()),
+                Piece::new(
+                    t.created
+                        .as_deref()
+                        .map(|c| format!(" · {}", c.get(..10).unwrap_or(c)))
+                        .unwrap_or_default(),
+                    gray,
+                ),
+                Piece::new(
+                    t.assignee
+                        .as_deref()
+                        .map(|a| format!(" @{a}"))
+                        .unwrap_or_default(),
+                    Style::new().cyan(),
+                ),
+            ],
+        ];
+        // What it waits on, each blocker a link, with its status.
+        if !t.blocked_by.is_empty() {
+            let mut pieces = vec![Piece::new("Blocked by ", gray)];
+            for (n, b) in t.blocked_by.iter().enumerate() {
+                if n > 0 {
+                    pieces.push(Piece::new(", ", gray));
+                }
+                let status = self
+                    .tickets
+                    .iter()
+                    .find(|o| o.id.eq_ignore_ascii_case(b))
+                    .map(|o| o.status.clone());
+                let target = Target::Note(b.clone());
+                pieces.push(Piece {
+                    text: self.shorts.bare(b).to_owned(),
+                    style: link_style(self, &target),
+                    link: Some(links.len()),
+                });
+                links.push(target);
+                pieces.push(match status {
+                    Some(s) => Piece::new(
+                        format!(" {}", s.as_deref().unwrap_or("-")),
+                        status_style(self, s.as_deref()),
+                    ),
+                    None => Piece::new(" missing", Style::new().red()),
+                });
+            }
+            lines.push(pieces);
+        }
+        lines.push(Vec::new());
+        lines.extend(body_lines(&self.detail, &mut links, &|t| {
+            link_style(self, t)
+        }));
+        (lines, links)
+    }
+}
+
+/// A note's body as lines of pieces: headings bold, code dim, links
+/// coloured by `look` and added to `links`.
+fn body_lines(
+    text: &str,
+    links: &mut Vec<Target>,
+    look: &dyn Fn(&Target) -> Style,
+) -> Vec<Vec<Piece>> {
     let body = crate::note::body(text);
     let mut out = Vec::new();
     let mut code = false;
     for line in body.trim_start_matches(['\r', '\n']).lines() {
         if line.starts_with("```") {
             code = !code;
-            out.push(Line::from(line.to_owned()).dark_gray());
+            out.push(vec![Piece::new(line, Style::new().dark_gray())]);
             continue;
         }
         if code {
-            out.push(Line::from(line.to_owned()).style(Style::new().fg(Color::Cyan)));
+            out.push(vec![Piece::new(line, Style::new().fg(Color::Cyan))]);
         } else if line.starts_with('#') {
-            out.push(
-                Line::from(line.trim_start_matches('#').trim().to_owned())
-                    .bold()
-                    .underlined(),
-            );
+            out.push(vec![Piece::new(
+                line.trim_start_matches('#').trim(),
+                Style::new().bold().underlined(),
+            )]);
         } else {
-            out.push(Line::from(inline_spans(line)));
+            out.push(inline(line, links, look));
         }
     }
     out
 }
 
-/// `[[links]]` and `code` within a line.
-fn inline_spans(line: &str) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let mut rest = line;
-    while !rest.is_empty() {
-        let link = rest.find("[[");
-        let tick = rest.find('`');
-        let (at, is_link) = match (link, tick) {
-            (Some(l), Some(t)) if t < l => (t, false),
-            (Some(l), _) => (l, true),
-            (None, Some(t)) => (t, false),
-            (None, None) => break,
+/// What starts at a place in a line of prose.
+enum Found {
+    /// A `code span`, shown without its backticks.
+    Code(String),
+    /// A link, shown as its text.
+    Link(String, Target),
+}
+
+/// The pieces of a line of prose: plain text, `code`, and links, each
+/// link added to `links` and styled by `look`. Links are `[[wiki links]]`,
+/// `[markdown](https://…)` links, `<https://…>` autolinks and bare http(s)
+/// addresses; inside a code span nothing is a link.
+fn inline(line: &str, links: &mut Vec<Target>, look: &dyn Fn(&Target) -> Style) -> Vec<Piece> {
+    let mut out = Vec::new();
+    let mut plain = 0;
+    let mut at = 0;
+    while let Some(c) = line[at..].chars().next() {
+        let rest = &line[at..];
+        let found = code_span(rest)
+            .or_else(|| wiki_link(rest))
+            .or_else(|| markdown_link(rest))
+            .or_else(|| autolink(rest))
+            .or_else(|| bare_url(line, at));
+        let Some((len, found)) = found else {
+            at += c.len_utf8();
+            continue;
         };
-        let (open, close) = if is_link { ("[[", "]]") } else { ("`", "`") };
-        let Some(end) = rest[at + open.len()..].find(close) else {
-            break;
-        };
-        spans.push(Span::raw(rest[..at].to_owned()));
-        let inner = &rest[at + open.len()..at + open.len() + end];
-        spans.push(if is_link {
-            Span::raw(inner.split('|').next_back().unwrap_or(inner).to_owned())
-                .fg(Color::Blue)
-                .underlined()
-        } else {
-            Span::raw(inner.to_owned()).fg(Color::Cyan)
+        if plain < at {
+            out.push(Piece::new(&line[plain..at], Style::new()));
+        }
+        out.push(match found {
+            Found::Code(text) => Piece::new(text, Style::new().fg(Color::Cyan)),
+            Found::Link(text, target) => {
+                let piece = Piece {
+                    text,
+                    style: look(&target),
+                    link: Some(links.len()),
+                };
+                links.push(target);
+                piece
+            }
         });
-        rest = &rest[at + open.len() + end + close.len()..];
+        at += len;
+        plain = at;
     }
-    spans.push(Span::raw(rest.to_owned()));
-    spans
+    if plain < line.len() {
+        out.push(Piece::new(&line[plain..], Style::new()));
+    }
+    out
+}
+
+/// A `code span` at the start of `rest`, and how long it is.
+fn code_span(rest: &str) -> Option<(usize, Found)> {
+    let inner = rest.strip_prefix('`')?;
+    let end = inner.find('`')?;
+    Some((end + 2, Found::Code(inner[..end].to_owned())))
+}
+
+/// A `[[target#heading|alias]]` at the start of `rest`, shown as its alias,
+/// or else as written.
+fn wiki_link(rest: &str) -> Option<(usize, Found)> {
+    let inner = rest.strip_prefix("[[")?;
+    let end = inner.find("]]")?;
+    let inner = &inner[..end];
+    let target = inner.split(['|', '#']).next().unwrap_or("").trim();
+    if target.is_empty() {
+        return None;
+    }
+    let shown = inner.split('|').next_back().unwrap_or(inner);
+    Some((
+        end + 4,
+        Found::Link(shown.to_owned(), Target::Note(target.to_owned())),
+    ))
+}
+
+/// Whether a markdown link's destination is somewhere outside the vault.
+fn is_url(dest: &str) -> bool {
+    dest.contains("://") || dest.starts_with("mailto:")
+}
+
+/// A `[text](https://…)` at the start of `rest`, shown as its text.
+fn markdown_link(rest: &str) -> Option<(usize, Found)> {
+    let inner = rest.strip_prefix('[')?;
+    let close = inner.find(']')?;
+    let text = &inner[..close];
+    if text.contains('[') {
+        return None;
+    }
+    let after = inner[close + 1..].strip_prefix('(')?;
+    let end = after.find(')')?;
+    let url = after[..end].trim();
+    if !is_url(url) || url.contains(char::is_whitespace) {
+        return None;
+    }
+    let shown = if text.trim().is_empty() { url } else { text };
+    Some((
+        close + end + 4,
+        Found::Link(shown.to_owned(), Target::Url(url.to_owned())),
+    ))
+}
+
+/// Whether `text` starts with a web address's scheme.
+fn starts_web(text: &str) -> bool {
+    text.starts_with("https://") || text.starts_with("http://")
+}
+
+/// A `<https://…>` at the start of `rest`, shown without its brackets.
+fn autolink(rest: &str) -> Option<(usize, Found)> {
+    let inner = rest.strip_prefix('<')?;
+    let end = inner.find('>')?;
+    let url = &inner[..end];
+    if !starts_web(url) || url.contains(char::is_whitespace) {
+        return None;
+    }
+    Some((
+        end + 2,
+        Found::Link(url.to_owned(), Target::Url(url.to_owned())),
+    ))
+}
+
+/// A bare http(s) address starting at `at` in `line`, not inside a word,
+/// without the punctuation after it, such as a full stop or the bracket
+/// round it.
+fn bare_url(line: &str, at: usize) -> Option<(usize, Found)> {
+    let rest = &line[at..];
+    if !starts_web(rest)
+        || line[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+    {
+        return None;
+    }
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == '<' || c == '>')
+        .unwrap_or(rest.len());
+    let mut url = &rest[..end];
+    while let Some(last) = url.chars().next_back() {
+        let unbalanced = |open: char| url.matches(open).count() < url.matches(last).count();
+        let cut = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '*' | '_' => true,
+            ')' => unbalanced('('),
+            ']' => unbalanced('['),
+            _ => false,
+        };
+        if !cut {
+            break;
+        }
+        url = &url[..url.len() - last.len_utf8()];
+    }
+    if url.ends_with("://") {
+        return None;
+    }
+    Some((
+        url.len(),
+        Found::Link(url.to_owned(), Target::Url(url.to_owned())),
+    ))
+}
+
+/// The Obsidian vault `dir` is in: the nearest folder above it, or it,
+/// holding `.obsidian`.
+fn vault_of(dir: &Path) -> Option<PathBuf> {
+    let dir = std::path::absolute(dir).ok()?;
+    dir.ancestors()
+        .find(|a| a.join(".obsidian").is_dir())
+        .map(Path::to_owned)
+}
+
+/// The file a wiki link's `target` names in `vault`, as Obsidian finds
+/// one: by its name, or the end of its path, in any case, with `.md` left
+/// off for a note. Of several, the one nearest the vault's top, then the
+/// first by path. Hidden folders, such as `.obsidian` and `.trash`, are
+/// skipped.
+fn find_in_vault(vault: &Path, target: &str) -> Option<PathBuf> {
+    let want = target.trim().trim_start_matches('/').to_lowercase();
+    let mut best: Option<(usize, PathBuf)> = None;
+    let mut dirs = vec![vault.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(path);
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(vault) else {
+                continue;
+            };
+            let rel = rel.to_string_lossy().to_lowercase();
+            let key = rel.strip_suffix(".md").unwrap_or(&rel);
+            if key == want || key.ends_with(&format!("/{want}")) {
+                let depth = rel.matches('/').count();
+                if best.as_ref().is_none_or(|(d, p)| (depth, &path) < (*d, p)) {
+                    best = Some((depth, path));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 /// The latest change noticed, such as `DCV-kqzv: todo → doing, 20s ago`.
@@ -1823,6 +2389,7 @@ const LIST_KEYS: &[BarKey] = &[
     ("w who", 2),
     ("e edit", 2),
     ("o Obsidian", 5),
+    ("Tab links", 4),
     ("? help", 0),
     ("q quit", 3),
 ];
@@ -1938,7 +2505,17 @@ fn bar(app: &App, width: usize, most: usize) -> (Vec<String>, Style) {
             (fresh.unwrap_or_default(), keys, Style::new().dark_gray())
         }
     };
-    (bar_lines(&lead, keys, width, most), style)
+    // In the list, a marked link and somewhere to go back to come first.
+    let mut keys = keys.to_vec();
+    if app.message.is_none() && app.mode == Mode::Normal && app.arrange == Arrange::List {
+        if !app.back.is_empty() {
+            keys.insert(0, ("⌫ back", 1));
+        }
+        if app.focus.is_some() {
+            keys.insert(0, ("Enter follow", 1));
+        }
+    }
+    (bar_lines(&lead, &keys, width, most), style)
 }
 
 /// `text` cut to `width` characters, ending in … if it was cut.
@@ -1973,6 +2550,9 @@ const HELP: &[(&str, &str)] = &[
     ("n", "new ticket"),
     ("e Enter", "edit in $EDITOR"),
     ("o", "open in Obsidian"),
+    ("Tab ⇧Tab", "mark the next or previous link"),
+    ("Enter click", "follow the marked or clicked link"),
+    ("⌫ -", "back to where the link was followed from"),
     ("r", "reload (changes show by themselves)"),
     ("b", "board: a column per status (b again: list)"),
     ("w", "who: by assignee, and what's ready (w: list)"),
@@ -2096,15 +2676,12 @@ pub fn run(folder: Folder, access: Access) -> anyhow::Result<()> {
             app.tick();
             continue;
         }
-        let key = match event::read()? {
-            Event::Key(key) => key,
-            Event::Mouse(m) => {
-                app.mouse(m);
-                continue;
-            }
+        let action = match event::read()? {
+            Event::Key(key) => app.key(key, &mut crate::id::draw),
+            Event::Mouse(m) => app.mouse(m),
             _ => continue,
         };
-        match app.key(key, &mut crate::id::draw) {
+        match action {
             Action::None => {}
             Action::Quit => return Ok(()),
             Action::Edit(path) => {
@@ -2116,8 +2693,8 @@ pub fn run(folder: Folder, access: Access) -> anyhow::Result<()> {
                     app.message = Some(format!("{e:#}"));
                 }
             }
-            Action::Obsidian(path) => {
-                if let Err(e) = open_in_obsidian(&path) {
+            Action::Open(url) => {
+                if let Err(e) = open_url(&url) {
                     app.message = Some(format!("{e:#}"));
                 }
             }
@@ -2174,9 +2751,22 @@ fn edit(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn open_in_obsidian(path: &Path) -> anyhow::Result<()> {
-    let url = obsidian_url(path);
-    let status = std::process::Command::new("open").arg(&url).status()?;
+/// Opens `url` with the system's opener, `open` on macOS and `xdg-open`
+/// elsewhere, which hands an `obsidian://` link to Obsidian and a web
+/// address to the default browser.
+fn open_url(url: &str) -> anyhow::Result<()> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    // Its output would land on the viewer's screen.
+    let status = std::process::Command::new(opener)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
     if !status.success() {
         anyhow::bail!("couldn't open {url}");
     }
@@ -2783,10 +3373,353 @@ mod tests {
     }
 
     #[test]
-    fn links_and_code_are_styled_in_the_body() {
-        let spans = inline_spans("See [[DCV-1 Thing|thing]] and `x`.");
-        let text: Vec<_> = spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text, ["See ", "thing", " and ", "x", "."]);
+    fn links_and_code_are_found_in_the_body() {
+        let mut links = Vec::new();
+        let pieces = inline(
+            "See [[DCV-1 Thing#Notes|thing]], `[[not a link]]`, [docs](https://a.b/c), \
+             <https://a.b/auto> and https://a.b/x_(y). Not [this](Other note.md) or xhttps://a.b.",
+            &mut links,
+            &|_| Style::new().blue(),
+        );
+        let text: Vec<(&str, Option<usize>)> =
+            pieces.iter().map(|p| (p.text.as_str(), p.link)).collect();
+        assert_eq!(
+            text,
+            [
+                ("See ", None),
+                ("thing", Some(0)),
+                (", ", None),
+                ("[[not a link]]", None),
+                (", ", None),
+                ("docs", Some(1)),
+                (", ", None),
+                ("https://a.b/auto", Some(2)),
+                (" and ", None),
+                ("https://a.b/x_(y)", Some(3)),
+                (". Not [this](Other note.md) or xhttps://a.b.", None),
+            ]
+        );
+        assert_eq!(
+            links,
+            [
+                Target::Note("DCV-1 Thing".into()),
+                Target::Url("https://a.b/c".into()),
+                Target::Url("https://a.b/auto".into()),
+                Target::Url("https://a.b/x_(y)".into()),
+            ]
+        );
+        // A bare address in brackets leaves the bracket and full stop out.
+        let mut links = Vec::new();
+        inline("(see https://a.b/c.)", &mut links, &|_| Style::new());
+        assert_eq!(links, [Target::Url("https://a.b/c".into())]);
+    }
+
+    fn pieces(parts: &[(&str, Option<usize>)]) -> Vec<Piece> {
+        parts
+            .iter()
+            .map(|&(text, link)| Piece {
+                text: text.into(),
+                style: Style::new(),
+                link,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_wrap_records_each_cell_of_a_link_split_across_lines() {
+        let lines = vec![
+            pieces(&[
+                ("See ", None),
+                ("the other ticket", Some(0)),
+                (" now.", None),
+            ]),
+            vec![],
+            pieces(&[("  Indented ", None), ("x", Some(1))]),
+            pieces(&[("abcdefghijklmnopqrstuvwxyz", Some(2))]),
+        ];
+        let w = wrap(&lines, 12);
+        let text: Vec<String> = w.lines.iter().map(|l| l.to_string()).collect();
+        assert_eq!(
+            text,
+            [
+                "See the",
+                "other ticket",
+                "now.",
+                "",
+                "  Indented x",
+                "abcdefghijkl",
+                "mnopqrstuvwx",
+                "yz",
+            ]
+        );
+        let hit = |link, row, x, width| Hit {
+            link,
+            row,
+            x,
+            width,
+        };
+        assert_eq!(
+            w.hits,
+            [
+                hit(0, 0, 4, 3),
+                hit(0, 1, 0, 12),
+                hit(1, 4, 11, 1),
+                hit(2, 5, 0, 12),
+                hit(2, 6, 0, 12),
+                hit(2, 7, 0, 2),
+            ]
+        );
+    }
+
+    /// Tickets in a folder in an Obsidian vault, Alpha linking to the
+    /// others, to a note elsewhere in the vault and to the web.
+    fn linked() -> (tempfile::TempDir, App) {
+        let vault = tempfile::tempdir().unwrap();
+        fs::create_dir_all(vault.path().join(".obsidian")).unwrap();
+        fs::create_dir_all(vault.path().join("Projects")).unwrap();
+        fs::write(vault.path().join("Projects/dcv.md"), "The project.\n").unwrap();
+        let dir = vault.path().join("Tickets");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(crate::config::FILE),
+            toml::to_string(&Config::starter("DCV")).unwrap(),
+        )
+        .unwrap();
+        let note = |name: &str, status: &str, body: &str| {
+            let id = name.split(' ').next().unwrap();
+            fs::write(
+                dir.join(format!("{name}.md")),
+                format!("---\nid: {id}\nstatus: {status}\nkind: bug\ncreated: 2026-12-01T00:00:00Z\n---\n{body}"),
+            )
+            .unwrap();
+        };
+        note(
+            "DCV-kkkk Alpha",
+            "todo",
+            "See [[DCV-llll Beta]] and [[DCV-mmmm Gamma|the done one]].\n\n\
+             The [[dcv]] project, [[Nowhere]], and [docs](https://example.com/docs).\n",
+        );
+        note("DCV-llll Beta", "doing", "Back to [[dcv-kkkk alpha]].\n");
+        note("DCV-mmmm Gamma", "done", "Finished.\n");
+        let app = App::new(Folder::open(&dir).unwrap()).unwrap();
+        (vault, app)
+    }
+
+    /// Where `needle` first shows on the screen, as a column and row.
+    fn spot(s: &str, needle: &str) -> (u16, u16) {
+        for (y, line) in s.lines().enumerate() {
+            if let Some(b) = line.find(needle) {
+                return (line[..b].chars().count() as u16, y as u16);
+            }
+        }
+        panic!("{needle} isn't on the screen:\n{s}");
+    }
+
+    fn click(app: &mut App, (column, row): (u16, u16)) -> Action {
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn hit_key(app: &mut App, code: KeyCode) -> Action {
+        app.key(KeyEvent::new(code, KeyModifiers::NONE), &mut || {
+            "zzzz".to_string()
+        })
+    }
+
+    #[test]
+    fn clicking_a_ticket_link_shows_it_and_backspace_goes_back() {
+        let (_v, mut app) = linked();
+        assert_eq!(app.selected().unwrap().id, "DCV-kkkk");
+        let s = screen_at(&mut app, 100, 30);
+        assert!(!s.contains("⌫ back"), "{s}");
+        let (x, y) = spot(&s, "the done one");
+        // A click beside a link does nothing.
+        assert_eq!(click(&mut app, (x - 2, y)), Action::None);
+        assert_eq!(app.selected().unwrap().id, "DCV-kkkk");
+        // Gamma is done, so the open filter hides it: following the link
+        // shows every status and selects it.
+        assert_eq!(click(&mut app, (x + 4, y)), Action::None);
+        assert_eq!(app.selected().unwrap().id, "DCV-mmmm");
+        assert_eq!(app.statuses, Statuses::All);
+        let s = screen_at(&mut app, 100, 30);
+        assert!(s.contains("Finished."), "{s}");
+        assert!(s.contains("⌫ back"), "{s}");
+        // Backspace goes back to Alpha, and - does too, after Beta.
+        hit_key(&mut app, KeyCode::Backspace);
+        assert_eq!(app.selected().unwrap().id, "DCV-kkkk");
+        let s = screen_at(&mut app, 100, 30);
+        click(&mut app, spot(&s, "DCV-llll Beta"));
+        assert_eq!(app.selected().unwrap().id, "DCV-llll");
+        // Beta links back to Alpha in another case.
+        let s = screen_at(&mut app, 100, 30);
+        click(&mut app, spot(&s, "dcv-kkkk alpha"));
+        assert_eq!(app.selected().unwrap().id, "DCV-kkkk");
+        press(&mut app, "-");
+        assert_eq!(app.selected().unwrap().id, "DCV-llll");
+        press(&mut app, "-");
+        assert_eq!(app.selected().unwrap().id, "DCV-kkkk");
+        hit_key(&mut app, KeyCode::Backspace);
+        assert!(screen_at(&mut app, 100, 30).contains("nowhere to go back to"));
+    }
+
+    #[test]
+    fn a_ticket_link_hidden_by_a_search_clears_it() {
+        let (_v, mut app) = linked();
+        press(&mut app, "/project\n");
+        assert_eq!(ids(&app), ["DCV-kkkk"]);
+        let s = screen_at(&mut app, 100, 30);
+        click(&mut app, spot(&s, "DCV-llll Beta"));
+        assert_eq!(app.selected().unwrap().id, "DCV-llll");
+        assert_eq!(app.query, "");
+        assert_eq!(app.statuses, Statuses::Open);
+    }
+
+    #[test]
+    fn ticket_links_show_their_status_colour() {
+        let (_v, mut app) = linked();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let s = screen_at(&mut app, 100, 30);
+        let buffer = terminal.backend().buffer();
+        let at = |needle| {
+            let (x, y) = spot(&s, needle);
+            &buffer[(x, y)]
+        };
+        // Done is green, doing yellow, and a note that isn't a ticket blue.
+        assert_eq!(at("the done one").fg, Color::Green);
+        assert_eq!(at("DCV-llll Beta").fg, Color::Yellow);
+        assert_eq!(at("dcv project").fg, Color::Blue);
+        assert!(
+            at("dcv project")
+                .modifier
+                .contains(ratatui::style::Modifier::UNDERLINED)
+        );
+    }
+
+    #[test]
+    fn tab_marks_links_and_enter_follows_the_marked_one() {
+        let (_v, mut app) = linked();
+        // Enter with nothing marked still edits.
+        assert!(matches!(press(&mut app, "\n"), Action::Edit(_)));
+        hit_key(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Some(0));
+        let s = screen_at(&mut app, 100, 30);
+        assert!(s.contains("Enter follow"), "{s}");
+        hit_key(&mut app, KeyCode::Tab);
+        hit_key(&mut app, KeyCode::BackTab);
+        assert_eq!(app.focus, Some(0));
+        // Shift-Tab from the first wraps round to the last: the docs.
+        hit_key(&mut app, KeyCode::BackTab);
+        assert_eq!(app.focus, Some(4));
+        assert_eq!(
+            press(&mut app, "\n"),
+            Action::Open("https://example.com/docs".into())
+        );
+        // Esc lets go of the mark rather than quitting.
+        assert_eq!(press(&mut app, "\x1b"), Action::None);
+        assert_eq!(app.focus, None);
+        hit_key(&mut app, KeyCode::Tab);
+        assert_eq!(press(&mut app, "\n"), Action::None);
+        assert_eq!(app.selected().unwrap().id, "DCV-llll");
+        // The mark doesn't follow to the new ticket.
+        assert_eq!(app.focus, None);
+        // A ticket without links says so.
+        press(&mut app, "f");
+        let gamma = app
+            .shown
+            .iter()
+            .position(|&i| app.tickets[i].id == "DCV-mmmm");
+        app.select(gamma);
+        hit_key(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, None);
+        assert!(screen_at(&mut app, 100, 30).contains("no links in this ticket"));
+    }
+
+    #[test]
+    fn other_links_open_in_obsidian_or_the_browser() {
+        let (vault, mut app) = linked();
+        let s = screen_at(&mut app, 100, 30);
+        let note = std::path::absolute(vault.path().join("Projects/dcv.md")).unwrap();
+        assert_eq!(
+            click(&mut app, spot(&s, "dcv project")),
+            Action::Open(obsidian_url(&note))
+        );
+        assert!(obsidian_url(&note).starts_with("obsidian://open?path=/"));
+        assert_eq!(
+            click(&mut app, spot(&s, "docs")),
+            Action::Open("https://example.com/docs".into())
+        );
+        assert_eq!(app.selected().unwrap().id, "DCV-kkkk");
+        // A link to no note in the vault says so and opens nothing.
+        assert_eq!(click(&mut app, spot(&s, "Nowhere")), Action::None);
+        let s = screen_at(&mut app, 100, 30);
+        assert!(s.contains("[[Nowhere]] names no note in the vault"), "{s}");
+        // Outside a vault, nothing can be opened.
+        let (_d, mut outside) = super::tests::app();
+        let s = screen(&mut outside);
+        assert_eq!(click(&mut outside, spot(&s, "dcv")), Action::None);
+        assert!(screen(&mut outside).contains("isn't in an Obsidian vault"));
+    }
+
+    #[test]
+    fn vault_links_match_by_name_or_path_end_in_any_case() {
+        let vault = tempfile::tempdir().unwrap();
+        let v = vault.path();
+        for f in [
+            "Deep/Down/Plan.md",
+            "Plan.md",
+            "Other/Plan.md",
+            ".trash/Gone.md",
+            "a.png",
+        ] {
+            let path = v.join(f);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        assert_eq!(find_in_vault(v, "plan"), Some(v.join("Plan.md")));
+        assert_eq!(
+            find_in_vault(v, "Down/Plan"),
+            Some(v.join("Deep/Down/Plan.md"))
+        );
+        assert_eq!(
+            find_in_vault(v, "other/plan"),
+            Some(v.join("Other/Plan.md"))
+        );
+        assert_eq!(find_in_vault(v, "a.png"), Some(v.join("a.png")));
+        assert_eq!(find_in_vault(v, "Gone"), None);
+        assert_eq!(find_in_vault(v, "lan"), None);
+    }
+
+    #[test]
+    fn tab_scrolls_the_marked_link_into_view() {
+        let (_d, mut app) = scrolling();
+        let path = app.selected().unwrap().path.clone();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            format!("{text}See [[DCV-36 Edit a view in the page]].\n"),
+        )
+        .unwrap();
+        app.reload().unwrap();
+        screen_at(&mut app, 200, 50);
+        assert_eq!(app.scroll, 0);
+        hit_key(&mut app, KeyCode::Tab);
+        let s = screen_at(&mut app, 200, 50);
+        assert!(app.scroll > 0, "{s}");
+        let (x, y) = spot(&s, "DCV-36 Edit");
+        assert!(
+            app.panes
+                .text
+                .contains(ratatui::layout::Position::new(x, y)),
+            "{s}"
+        );
+        // Clicking it where it's scrolled to follows it.
+        click(&mut app, (x, y));
+        assert_eq!(app.selected().unwrap().id, "DCV-36");
     }
 
     #[test]
