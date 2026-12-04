@@ -1,5 +1,7 @@
 //! The shortest unique prefix of each ticket's name, and printing it as jj
 //! prints change IDs: that part bold magenta, the rest of the letters grey.
+//! Inside a folder names are printed bare, without the folder's prefix,
+//! since it tells tickets in one folder nothing apart.
 //!
 //! The prefix is the shortest one `Folder::find` accepts. As jj passes over
 //! hidden commits, an open ticket's prefix is worked out among the open
@@ -77,17 +79,18 @@ impl Shorts {
         }
     }
 
-    /// The name, with its short part highlighted when `color` is on.
+    /// The name as shown inside the folder: without the folder's prefix,
+    /// so `DCV-kqzv` gives `kqzv` and `DCV-42` gives `42`.
+    pub fn bare<'a>(&self, name: &'a str) -> &'a str {
+        id::suffix(&self.prefix, name)
+    }
+
+    /// The name shown bare, with its short part highlighted when `color`
+    /// is on: `DCV-kqzv` gives `kqzv`.
     pub fn paint(&self, name: &str, color: Color) -> String {
         match (color, self.split(name)) {
-            (Color::Off, _) | (_, (_, "", _)) => name.to_owned(),
-            (Color::On, (head, short, rest)) => {
-                let mut out = format!("{head}{MAGENTA_BOLD}{short}{RESET}");
-                if !rest.is_empty() {
-                    out.push_str(&format!("{GREY}{rest}{RESET}"));
-                }
-                out
-            }
+            (Color::Off, _) | (_, (_, "", _)) => self.bare(name).to_owned(),
+            (Color::On, (_, short, rest)) => highlight(short, rest),
         }
     }
 
@@ -99,14 +102,26 @@ impl Shorts {
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_default();
         match file.strip_prefix(name) {
-            Some(rest) if color == Color::On && shown.ends_with(&file) => format!(
-                "{}{}{rest}",
-                &shown[..shown.len() - file.len()],
-                self.paint(name, color)
-            ),
+            Some(after) if color == Color::On && shown.ends_with(&file) => match self.split(name) {
+                (_, "", _) => shown,
+                (head, short, rest) => format!(
+                    "{}{head}{}{after}",
+                    &shown[..shown.len() - file.len()],
+                    highlight(short, rest)
+                ),
+            },
             _ => shown,
         }
     }
+}
+
+/// The letters to type bold magenta, and the rest grey.
+fn highlight(short: &str, rest: &str) -> String {
+    let mut out = format!("{MAGENTA_BOLD}{short}{RESET}");
+    if !rest.is_empty() {
+        out.push_str(&format!("{GREY}{rest}{RESET}"));
+    }
+    out
 }
 
 const MAGENTA_BOLD: &str = "\x1b[1;35m";
@@ -204,14 +219,17 @@ mod tests {
     }
 
     #[test]
-    fn paint_colours_the_short_part_only_when_on() {
+    fn paint_shows_names_bare_and_colours_the_short_part_only_when_on() {
         let shorts = Shorts::new(&dcv(), &tickets(&["DCV-kqzv", "DCV-42"]));
-        assert_eq!(shorts.paint("DCV-kqzv", Color::Off), "DCV-kqzv");
+        assert_eq!(shorts.paint("DCV-kqzv", Color::Off), "kqzv");
         assert_eq!(
             shorts.paint("DCV-kqzv", Color::On),
-            "DCV-\x1b[1;35mk\x1b[0m\x1b[90mqzv\x1b[0m"
+            "\x1b[1;35mk\x1b[0m\x1b[90mqzv\x1b[0m"
         );
-        assert_eq!(shorts.paint("DCV-42", Color::On), "DCV-42");
+        assert_eq!(shorts.paint("DCV-42", Color::On), "42");
+        assert_eq!(shorts.paint("DCV-42", Color::Off), "42");
+        // A name from another folder keeps its prefix.
+        assert_eq!(shorts.paint("TM-kqzv", Color::On), "TM-kqzv");
         let path = Path::new("/t/DCV-kqzv Title.md");
         assert_eq!(
             shorts.paint_path(path, "DCV-kqzv", Color::Off),
@@ -220,6 +238,18 @@ mod tests {
         assert_eq!(
             shorts.paint_path(path, "DCV-kqzv", Color::On),
             "/t/DCV-\x1b[1;35mk\x1b[0m\x1b[90mqzv\x1b[0m Title.md"
+        );
+    }
+
+    #[test]
+    fn an_empty_prefix_paints_the_whole_name() {
+        let config = Config::starter("");
+        let shorts = Shorts::new(&config, &tickets(&["kqzv", "kqab"]));
+        assert_eq!(shorts.split("kqzv"), ("", "kqz", "v"));
+        assert_eq!(shorts.paint("kqzv", Color::Off), "kqzv");
+        assert_eq!(
+            shorts.paint_path(Path::new("/t/kqzv Title.md"), "kqzv", Color::On),
+            "/t/\x1b[1;35mkqz\x1b[0m\x1b[90mv\x1b[0m Title.md"
         );
     }
 

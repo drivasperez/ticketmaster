@@ -58,8 +58,12 @@ a `[templates]` entry in `.tk.toml`, with your body where the template says
 which every ticket gets. Fill in the template's headings rather than
 repeating them in the body.
 
-`tk new` prints the new ticket's name and path. Name tickets by that name
-in prose, commits and views, such as `DCV-kqzv`. Names never change, so
+`tk new` prints the new ticket's bare name and its path, whose file name
+starts with the full name (`--json` gives it as `id`). tk shows names bare,
+without the folder's prefix (`kqzv` for `DCV-kqzv`), in its listings and
+messages; the file name, the `id` field and `--json` output have the full
+name. Name tickets by their full name in prose, commits and views, such as
+`DCV-kqzv`, so a reader knows which project it is. Names never change, so
 they are safe to quote.
 
 Any command that takes a ticket also takes a prefix of the letters after

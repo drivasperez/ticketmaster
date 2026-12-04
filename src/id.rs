@@ -1,7 +1,8 @@
 //! Ticket names.
 //!
 //! A ticket's name is its folder's prefix and four letters from jj's
-//! alphabet, such as `DCV-kqzv`. The letters are drawn at random when the
+//! alphabet, such as `DCV-kqzv`, or just the letters in a folder whose
+//! prefix is empty. The letters are drawn at random when the
 //! ticket is made, so no two writers need to agree on a counter, and they
 //! never change. Older names with numbers, such as `DCV-42`, are read the
 //! same way; jj's alphabet has no digits, so the two can't be confused.
@@ -19,11 +20,23 @@ pub fn draw() -> String {
         .collect()
 }
 
+/// The name made of a prefix and a name part: `DCV-kqzv`, or `kqzv` when
+/// the prefix is empty.
+pub fn join(prefix: &str, part: &str) -> String {
+    if prefix.is_empty() {
+        part.to_owned()
+    } else {
+        format!("{prefix}-{part}")
+    }
+}
+
 /// The part of a name after its prefix, matching the prefix in any case:
-/// `DCV-kqzv` and `dcv-kqzv` give `kqzv`. Anything else is returned as is.
+/// `DCV-kqzv` and `dcv-kqzv` give `kqzv`. Anything else, and every name
+/// when the prefix is empty, is returned as is.
 pub fn suffix<'a>(prefix: &str, name: &'a str) -> &'a str {
     let n = prefix.len();
-    if name.len() > n + 1
+    if n > 0
+        && name.len() > n + 1
         && name.is_char_boundary(n)
         && name[..n].eq_ignore_ascii_case(prefix)
         && name.as_bytes()[n] == b'-'
@@ -31,6 +44,18 @@ pub fn suffix<'a>(prefix: &str, name: &'a str) -> &'a str {
         &name[n + 1..]
     } else {
         name
+    }
+}
+
+/// Whether a word, such as the first of a note's file name, is a ticket's
+/// name: the prefix and something after it, or with an empty prefix, four
+/// lowercase letters of jj's alphabet, as tk draws them, so that a title
+/// such as `Post mortem` isn't taken for one.
+pub fn is_name(prefix: &str, word: &str) -> bool {
+    if prefix.is_empty() {
+        word.len() == LETTERS && word.bytes().all(|b| ALPHABET.contains(&b))
+    } else {
+        suffix(prefix, word) != word
     }
 }
 
@@ -158,6 +183,28 @@ mod tests {
         assert_eq!(suffix("DCV", "kqzv"), "kqzv");
         assert_eq!(suffix("DCV", "DCV-"), "DCV-");
         assert_eq!(suffix("DCV", "DCVX-1"), "DCVX-1");
+    }
+
+    #[test]
+    fn an_empty_prefix_leaves_names_as_they_are() {
+        assert_eq!(join("DCV", "kqzv"), "DCV-kqzv");
+        assert_eq!(join("", "kqzv"), "kqzv");
+        assert_eq!(suffix("", "kqzv"), "kqzv");
+        assert_eq!(suffix("", "-kqzv"), "-kqzv");
+        assert_eq!(suffix("", "DCV-kqzv"), "DCV-kqzv");
+    }
+
+    #[test]
+    fn a_name_is_the_prefix_and_more_or_bare_letters_without_one() {
+        assert!(is_name("DCV", "DCV-kqzv"));
+        assert!(is_name("DCV", "dcv-42"));
+        assert!(!is_name("DCV", "kqzv"));
+        assert!(!is_name("DCV", "Notes"));
+        assert!(is_name("", "kqzv"));
+        assert!(!is_name("", "Post"));
+        assert!(!is_name("", "Note"));
+        assert!(!is_name("", "kqz"));
+        assert!(!is_name("", "42"));
     }
 
     #[test]

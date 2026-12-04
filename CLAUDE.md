@@ -17,7 +17,10 @@ provisional; when one complicates a change, ask whether it's still wanted.
   every other byte stay as they were (see `note.rs`).
 - A ticket's name is its folder's prefix plus four letters of jj's alphabet,
   drawn at random and never changed except by `tk doctor --fix` for a
-  duplicate. Older numbered names are read too.
+  duplicate. Older numbered names are read too. The prefix may be empty.
+- Output for people shows names bare, without the folder's prefix
+  (`Config::bare`, `Shorts::paint`); what's stored or leaves tk (file
+  names, `id`, links, `--json`) keeps the full name.
 - Anything that changes the folder holds its lock (an OS lock on
   `.tk.lock`, which stays), and rewrites a note only through
   `replace_note`, which renames a temporary file over it.

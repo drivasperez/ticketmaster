@@ -389,13 +389,19 @@ impl App {
             return Ok(());
         };
         if t.status.as_deref() == Some(next.as_str()) {
-            self.message = Some(format!("{} is already {next}", t.id));
+            self.message = Some(format!(
+                "{} is already {next}",
+                self.folder.config.bare(&t.id)
+            ));
             return Ok(());
         }
         let id = t.id.clone();
         let from = t.status.clone();
         self.folder.set(&id, &[("status".into(), next.clone())])?;
-        self.message = Some(format!("{id} is {next} · u to undo"));
+        self.message = Some(format!(
+            "{} is {next} · u to undo",
+            self.folder.config.bare(&id)
+        ));
         self.undo.push(Change { id, from, to: next });
         self.reload()
     }
@@ -435,12 +441,13 @@ impl App {
             return Ok(());
         };
         let id = t.id.clone();
+        let bare = self.folder.config.bare(&id).to_owned();
         if t.priority.as_deref() == Some(next.as_str()) {
-            self.message = Some(format!("{id} is already {next}"));
+            self.message = Some(format!("{bare} is already {next}"));
             return Ok(());
         }
         self.folder.set(&id, &[("priority".into(), next.clone())])?;
-        self.message = Some(format!("{id} is {next}"));
+        self.message = Some(format!("{bare} is {next}"));
         self.reload()
     }
 
@@ -453,23 +460,20 @@ impl App {
             return Ok(());
         };
         let now = self.folder.find(&change.id)?;
+        let bare = self.folder.config.bare(&change.id).to_owned();
         if now.status.as_deref() != Some(change.to.as_str()) {
             anyhow::bail!(
-                "{} is {} now, not {}, so it wasn't changed back",
-                change.id,
+                "{bare} is {} now, not {}, so it wasn't changed back",
                 now.status.as_deref().unwrap_or("without a status"),
                 change.to
             );
         }
         let Some(from) = change.from else {
-            anyhow::bail!(
-                "{} had no status before, so it wasn't changed back",
-                change.id
-            );
+            anyhow::bail!("{bare} had no status before, so it wasn't changed back");
         };
         self.folder
             .set(&change.id, &[("status".into(), from.clone())])?;
-        self.message = Some(format!("{} is {from} again", change.id));
+        self.message = Some(format!("{bare} is {from} again"));
         self.load()?;
         // Show it even if the filters would hide it now.
         if !self.passes(&change.id) {
@@ -768,7 +772,7 @@ impl App {
                             },
                             draw,
                         )?;
-                        self.message = Some(format!("made {}", t.id));
+                        self.message = Some(format!("made {}", self.folder.config.bare(&t.id)));
                         // Show it even if the filters would hide it.
                         self.clear_filters(Statuses::Open);
                         self.list.select(None);
@@ -1025,7 +1029,7 @@ fn draw_split(frame: &mut Frame, app: &mut App, main: Rect) {
         .map(|(row, &i)| {
             let t = &app.tickets[i];
             let tree = 2 * app.depth[row] + if app.kids[row] > 0 { 3 } else { 0 };
-            t.id.len()
+            app.shorts.bare(&t.id).len()
                 + t.status.as_deref().unwrap_or("-").len()
                 + t.title.chars().count()
                 + 3
@@ -1083,7 +1087,10 @@ fn draw_popup(frame: &mut Frame, app: &App) {
                 })
                 .collect();
             let mut state = ListState::default().with_selected(Some(*pick));
-            let id = app.selected().map(|t| t.id.clone()).unwrap_or_default();
+            let id = app
+                .selected()
+                .map(|t| app.shorts.bare(&t.id).to_owned())
+                .unwrap_or_default();
             frame.render_stateful_widget(
                 List::new(items)
                     .highlight_style(Style::new().reversed())
@@ -1107,7 +1114,10 @@ fn draw_popup(frame: &mut Frame, app: &App) {
                 })
                 .collect();
             let mut state = ListState::default().with_selected(Some(*pick));
-            let id = app.selected().map(|t| t.id.clone()).unwrap_or_default();
+            let id = app
+                .selected()
+                .map(|t| app.shorts.bare(&t.id).to_owned())
+                .unwrap_or_default();
             frame.render_stateful_widget(
                 List::new(items)
                     .highlight_style(Style::new().reversed())
@@ -1124,7 +1134,7 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
     let id_w = app
         .shown
         .iter()
-        .map(|&i| app.tickets[i].id.len())
+        .map(|&i| app.shorts.bare(&app.tickets[i].id).len())
         .max()
         .unwrap_or(0);
     let status_w = app
@@ -1175,7 +1185,9 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
                 tree.chars().count() + who.chars().count() + mark.content.chars().count(),
             );
             let mut spans = name_spans(&app.shorts, &t.id);
-            spans.push(Span::raw(" ".repeat(id_w - t.id.len() + 1)));
+            spans.push(Span::raw(
+                " ".repeat(id_w - app.shorts.bare(&t.id).len() + 1),
+            ));
             spans.extend([
                 Span::styled(
                     format!("{:status_w$} ", status.unwrap_or("-")),
@@ -1319,15 +1331,16 @@ fn draw_columns(
     }
 }
 
-/// A ticket's name as jj shows a change ID: the letters to type bold
-/// magenta, the rest grey.
+/// A ticket's name as jj shows a change ID, bare: the letters to type bold
+/// magenta, the rest grey. A numbered name is bold.
 fn name_spans(shorts: &Shorts, name: &str) -> Vec<Span<'static>> {
-    let (head, short, rest) = shorts.split(name);
-    vec![
-        Span::raw(head.to_owned()).bold(),
-        Span::raw(short.to_owned()).magenta().bold(),
-        Span::raw(rest.to_owned()).dark_gray(),
-    ]
+    match shorts.split(name) {
+        (_, "", _) => vec![Span::raw(shorts.bare(name).to_owned()).bold()],
+        (_, short, rest) => vec![
+            Span::raw(short.to_owned()).magenta().bold(),
+            Span::raw(rest.to_owned()).dark_gray(),
+        ],
+    }
 }
 
 fn draw_detail(frame: &mut Frame, app: &App, area: Rect) {
@@ -1338,7 +1351,7 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = vec![
         Line::from(t.title.clone()).bold(),
         Line::from(vec![
-            Span::raw(t.id.clone()),
+            Span::raw(app.shorts.bare(&t.id).to_owned()),
             Span::raw(" · ").dark_gray(),
             Span::styled(
                 t.status.clone().unwrap_or("no status".into()),
@@ -1381,7 +1394,7 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect) {
                 .iter()
                 .find(|o| o.id.eq_ignore_ascii_case(b))
                 .map(|o| o.status.clone());
-            spans.push(Span::raw(b.clone()));
+            spans.push(Span::raw(app.shorts.bare(b).to_owned()));
             spans.push(match status {
                 Some(s) => Span::styled(
                     format!(" {}", s.as_deref().unwrap_or("-")),
@@ -1473,7 +1486,7 @@ fn inline_spans(line: &str) -> Vec<Span<'static>> {
 fn latest_change(app: &App) -> Option<String> {
     let e = app.events.last()?;
     let age = recent::ago((app.clock)().duration_since(e.at));
-    Some(format!("{}: {}, {age}", e.id, e.what))
+    Some(format!("{}: {}, {age}", app.shorts.bare(&e.id), e.what))
 }
 
 /// What the bar says about notes that couldn't be read, such as
@@ -1763,8 +1776,8 @@ mod tests {
         assert_eq!(ids(&app), ["DCV-kkkk", "DCV-llll"]);
         let s = screen(&mut app);
         assert!(s.contains("open · 2 of 3"), "{s}");
-        assert!(s.contains("DCV-kkkk todo  Alpha"), "{s}");
-        assert!(s.contains("DCV-kkkk · todo · bug · 2026-12-01"), "{s}");
+        assert!(s.contains("kkkk todo  Alpha"), "{s}");
+        assert!(s.contains("kkkk · todo · bug · 2026-12-01"), "{s}");
         assert!(s.contains("About alpha."), "{s}");
         assert!(!s.contains("status: todo"), "front matter is hidden: {s}");
     }
@@ -1807,7 +1820,7 @@ mod tests {
         );
         let text = fs::read_to_string(&t.path).unwrap();
         assert!(text.contains("status: doing\n"));
-        assert!(screen(&mut app).contains("DCV-kkkk is doing"));
+        assert!(screen(&mut app).contains("kkkk is doing"));
         // Done hides it from the open list, and the selection moves on.
         press(&mut app, "]");
         assert_eq!(ids(&app), ["DCV-llll"]);
@@ -1834,7 +1847,7 @@ mod tests {
         );
         // It's back in the list and selected.
         assert_eq!(app.selected().unwrap().id, "DCV-kkkk");
-        assert!(screen(&mut app).contains("DCV-kkkk is doing again"));
+        assert!(screen(&mut app).contains("kkkk is doing again"));
         press(&mut app, "u");
         assert_eq!(
             app.folder.find("kkkk").unwrap().status.as_deref(),
@@ -1882,7 +1895,7 @@ mod tests {
         let (_d, mut app) = app();
         press(&mut app, "s");
         let s = screen(&mut app);
-        assert!(s.contains("Status of DCV-kkkk"), "{s}");
+        assert!(s.contains("Status of kkkk"), "{s}");
         assert!(s.contains("4 done"), "{s}");
         press(&mut app, "\x1b");
         assert_eq!(
@@ -1903,7 +1916,7 @@ mod tests {
         );
         // Picking the status it has already writes nothing and leaves no undo.
         press(&mut app, "s\n");
-        assert!(screen(&mut app).contains("DCV-kkkk is already draft"));
+        assert!(screen(&mut app).contains("kkkk is already draft"));
         press(&mut app, "uu");
         assert_eq!(
             app.folder.find("kkkk").unwrap().status.as_deref(),
@@ -1925,11 +1938,11 @@ mod tests {
         app.reload().unwrap();
         // The list shows each ticket's priority after its status.
         let s = screen(&mut app);
-        assert!(s.contains("DCV-kkkk todo  -  Alpha"), "{s}");
-        assert!(s.contains("DCV-llll doing p0 Beta"), "{s}");
+        assert!(s.contains("kkkk todo  -  Alpha"), "{s}");
+        assert!(s.contains("llll doing p0 Beta"), "{s}");
         press(&mut app, "p");
         let s = screen(&mut app);
-        assert!(s.contains("Priority of DCV-kkkk"), "{s}");
+        assert!(s.contains("Priority of kkkk"), "{s}");
         assert!(s.contains("3 p2"), "{s}");
         press(&mut app, "\x1b");
         assert_eq!(app.folder.find("kkkk").unwrap().priority, None);
@@ -1944,7 +1957,7 @@ mod tests {
             Some("p2")
         );
         let s = screen(&mut app);
-        assert!(s.contains("DCV-kkkk · todo · p2 · bug"), "{s}");
+        assert!(s.contains("kkkk · todo · p2 · bug"), "{s}");
         // The note's prose and other fields are untouched.
         let text = fs::read_to_string(&app.folder.find("kkkk").unwrap().path).unwrap();
         assert!(
@@ -1979,7 +1992,7 @@ mod tests {
         .unwrap();
         app.reload().unwrap();
         let s = screen(&mut app);
-        let row = s.lines().find(|l| l.starts_with("DCV-nnnn")).unwrap();
+        let row = s.lines().find(|l| l.starts_with("nnnn")).unwrap();
         // The title stops short of the column's edge with an ellipsis,
         // before the mark that says the ticket is new since the viewer
         // opened.
@@ -2128,7 +2141,7 @@ mod tests {
         let (dir, mut app) = app();
         fs::remove_file(dir.path().join("DCV-kkkk Alpha.md")).unwrap();
         assert_eq!(press(&mut app, "]"), Action::None);
-        assert!(screen(&mut app).contains("no ticket DCV-kkkk"));
+        assert!(screen(&mut app).contains("no ticket kkkk"));
     }
 
     #[test]
@@ -2164,10 +2177,10 @@ mod tests {
         // but it sits under Delta, which sits under Alpha.
         assert_eq!(ids(&app), ["DCV-kkkk", "DCV-nnnn", "DCV-oooo", "DCV-llll"]);
         let s = screen(&mut app);
-        assert!(s.contains("DCV-kkkk todo  ▾ Alpha"), "{s}");
-        assert!(s.contains("DCV-nnnn todo    ▾ Delta"), "{s}");
-        assert!(s.contains("DCV-oooo doing     Epsilon"), "{s}");
-        assert!(s.contains("DCV-llll doing Beta"), "{s}");
+        assert!(s.contains("kkkk todo  ▾ Alpha"), "{s}");
+        assert!(s.contains("nnnn todo    ▾ Delta"), "{s}");
+        assert!(s.contains("oooo doing     Epsilon"), "{s}");
+        assert!(s.contains("llll doing Beta"), "{s}");
     }
 
     #[test]
@@ -2176,7 +2189,7 @@ mod tests {
         press(&mut app, "/epsilon\n");
         assert_eq!(ids(&app), ["DCV-oooo"]);
         let s = screen(&mut app);
-        assert!(s.contains("DCV-oooo doing Epsilon"), "{s}");
+        assert!(s.contains("oooo doing Epsilon"), "{s}");
     }
 
     #[test]
@@ -2184,7 +2197,7 @@ mod tests {
         let (_d, mut app) = family();
         press(&mut app, "z");
         assert_eq!(ids(&app), ["DCV-kkkk", "DCV-llll"]);
-        assert!(screen(&mut app).contains("DCV-kkkk todo  ▸1 Alpha"));
+        assert!(screen(&mut app).contains("kkkk todo  ▸1 Alpha"));
         press(&mut app, "z");
         assert_eq!(ids(&app).len(), 4);
         // On a ticket with no children, z folds its parent and selects it.
@@ -2221,17 +2234,16 @@ mod tests {
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let buffer = terminal.backend().buffer();
         // The third row, under the title and the selected DCV-kkkk, is
-        // DCV-llll: "DCV-" plain, "l" magenta, "lll" grey.
-        let row: String = (0..8).map(|x| buffer[(x, 2)].symbol()).collect();
-        assert_eq!(row, "DCV-llll");
-        assert_eq!(buffer[(3, 2)].fg, Color::Reset);
-        assert_eq!(buffer[(4, 2)].fg, Color::Magenta);
+        // DCV-llll, shown bare: "l" magenta, "lll" grey.
+        let row: String = (0..5).map(|x| buffer[(x, 2)].symbol()).collect();
+        assert_eq!(row, "llll ");
+        assert_eq!(buffer[(0, 2)].fg, Color::Magenta);
         assert!(
-            buffer[(4, 2)]
+            buffer[(0, 2)]
                 .modifier
                 .contains(ratatui::style::Modifier::BOLD)
         );
-        for x in 5..8 {
+        for x in 1..4 {
             assert_eq!(buffer[(x, 2)].fg, Color::DarkGray);
         }
     }
@@ -2269,7 +2281,7 @@ mod tests {
         press(&mut app, "a");
         assert_eq!(ids(&app), ["DCV-oooo"]);
         let s = screen(&mut app);
-        assert!(s.contains("Blocked by DCV-kkkk todo"), "{s}");
+        assert!(s.contains("Blocked by kkkk todo"), "{s}");
         assert_eq!(app.blockers[app.shown[0]], ["DCV-kkkk"]);
         press(&mut app, "a");
         assert_eq!(app.assignee, None);
@@ -2359,12 +2371,12 @@ mod tests {
         later(&now, 20);
         let s = screen(&mut app);
         assert!(
-            s.contains("DCV-kkkk: todo → doing, claimed by claude-2, 20s ago"),
+            s.contains("kkkk: todo → doing, claimed by claude-2, 20s ago"),
             "{s}"
         );
-        let row = s.lines().find(|l| l.starts_with("DCV-kkkk")).unwrap();
+        let row = s.lines().find(|l| l.starts_with("kkkk")).unwrap();
         assert!(row.contains("Alpha ● @claude-2"), "{row}");
-        let beta = s.lines().find(|l| l.starts_with("DCV-llll")).unwrap();
+        let beta = s.lines().find(|l| l.starts_with("llll")).unwrap();
         assert!(!beta.contains('●'), "{beta}");
         // The title says how long since the folder changed: the note's
         // time, a moment after the test's clock started, or the change's.
@@ -2384,7 +2396,7 @@ mod tests {
         .unwrap();
         app.reload_if_changed().unwrap();
         assert_eq!(app.fade("DCV-nnnn"), Fade::Fresh);
-        assert!(screen(&mut app).contains("DCV-nnnn: new, todo, 0s ago"));
+        assert!(screen(&mut app).contains("nnnn: new, todo, 0s ago"));
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
         let dot = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
             terminal.draw(|f| draw(f, app)).unwrap();
@@ -2402,7 +2414,7 @@ mod tests {
         assert_eq!(dot(&mut app, &mut terminal), None);
         assert_eq!(app.fade("DCV-nnnn"), Fade::Gone);
         // The bar still names the last change in watch mode.
-        assert!(screen(&mut app).contains("DCV-nnnn: new, todo, 5m ago"));
+        assert!(screen(&mut app).contains("nnnn: new, todo, 5m ago"));
     }
 
     #[test]
@@ -2440,10 +2452,10 @@ mod tests {
         let lines: Vec<&str> = s.lines().collect();
         let heading = lines.iter().find(|l| l.contains(" doing · 1")).unwrap();
         let col = heading.find(" doing · 1").unwrap();
-        let row = lines.iter().find(|l| l.contains("DCV-llll")).unwrap();
-        let at = row.find("DCV-llll").unwrap();
+        let row = lines.iter().find(|l| l.contains("llll")).unwrap();
+        let at = row.find("llll").unwrap();
         assert!(at > col.saturating_sub(3) && at < col + 10, "{s}");
-        assert!(s.contains("DCV-nnnn @claude-3"), "{s}");
+        assert!(s.contains("nnnn @claude-3"), "{s}");
         assert!(s.contains("recently closed · 1"), "{s}");
         // b again is the list.
         press(&mut app, "b");
@@ -2509,7 +2521,7 @@ mod tests {
         assert!(s.contains("who · changed"), "{s}");
         assert!(s.contains("@agent-a · 1"), "{s}");
         assert!(s.contains("ready, unclaimed · 1"), "{s}");
-        assert!(s.contains("DCV-nnnn doing"), "{s}");
+        assert!(s.contains("nnnn doing"), "{s}");
         press(&mut app, "b");
         assert_eq!(app.arrange, Arrange::Board);
     }

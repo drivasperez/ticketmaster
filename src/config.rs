@@ -7,12 +7,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::id;
+
 pub const FILE: &str = ".tk.toml";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// What every ticket's name starts with, such as `DCV`.
+    /// What every ticket's name starts with, such as `DCV`. Empty for a
+    /// folder whose names never leave it: its names are just the letters,
+    /// in file names too.
     pub prefix: String,
     /// The statuses a ticket may have, in the order lists sort them.
     pub statuses: Vec<String>,
@@ -96,6 +100,22 @@ impl Config {
             .unwrap_or(&self.new_status)
     }
 
+    /// A name as tk shows it inside this folder: without the folder's own
+    /// prefix, so `DCV-kqzv` shows as `kqzv`. A name from another folder
+    /// keeps its prefix.
+    pub fn bare<'a>(&self, name: &'a str) -> &'a str {
+        id::suffix(&self.prefix, name)
+    }
+
+    /// The names in a list as tk shows them, joined with commas.
+    pub fn bare_list(&self, names: &[String]) -> String {
+        names
+            .iter()
+            .map(|n| self.bare(n))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     /// How long a claim may go without a note before it looks abandoned.
     pub fn stale_claim(&self) -> anyhow::Result<jiff::SignedDuration> {
         let text = self.stale_claim.as_deref().unwrap_or(STALE_CLAIM);
@@ -119,8 +139,8 @@ impl Config {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
-        if self.prefix.is_empty() || !self.prefix.chars().all(|c| c.is_ascii_alphanumeric()) {
-            bail!("the prefix must be letters and digits, such as DCV");
+        if !self.prefix.chars().all(|c| c.is_ascii_alphanumeric()) {
+            bail!("the prefix must be letters and digits, such as DCV, or empty");
         }
         if !self.statuses.contains(&self.new_status) {
             bail!("new_status {:?} isn't one of the statuses", self.new_status);
@@ -373,6 +393,29 @@ mod tests {
         .unwrap();
         let err = format!("{:#}", Config::read(dir.path()).unwrap_err());
         assert!(err.contains("template for \"design\""), "{err}");
+    }
+
+    #[test]
+    fn the_prefix_may_be_empty_but_not_punctuation() {
+        let dir = tempfile::tempdir().unwrap();
+        let rest = "statuses = [\"todo\", \"done\"]\nnew_status = \"todo\"\nkinds = [\"bug\"]\n";
+        std::fs::write(dir.path().join(FILE), format!("prefix = \"\"\n{rest}")).unwrap();
+        let config = Config::read(dir.path()).unwrap();
+        assert_eq!(config.bare("kqzv"), "kqzv");
+        std::fs::write(dir.path().join(FILE), format!("prefix = \"D-V\"\n{rest}")).unwrap();
+        assert!(Config::read(dir.path()).is_err());
+    }
+
+    #[test]
+    fn names_show_bare_inside_their_own_folder() {
+        let config = Config::starter("DCV");
+        assert_eq!(config.bare("DCV-kqzv"), "kqzv");
+        assert_eq!(config.bare("DCV-42"), "42");
+        assert_eq!(config.bare("TM-kqzv"), "TM-kqzv");
+        assert_eq!(
+            config.bare_list(&["DCV-kqzv".into(), "TM-lmno".into()]),
+            "kqzv, TM-lmno"
+        );
     }
 
     #[test]

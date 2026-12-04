@@ -26,6 +26,15 @@ tk ui --watch                   # read-only dashboard: b board, w who has what
 tk skill                        # instructions for agents
 ```
 
+Inside a folder, tk shows names bare, without the folder's prefix: `tk list`
+prints `kqzv` for `DCV-kqzv`, since every ticket there shares the prefix and
+it only pushes the letters that tell them apart to the right. That covers
+every listing, the messages commands print and `tk ui`. Stored names keep
+the prefix (file names, the `id` field and links), and so does whatever
+leaves tk: `--json` output gives `id` in full. A folder whose names never
+leave it can have an empty prefix (`tk init --prefix ""`), and then its file
+names are just the letters too.
+
 `tk list`, `tk show`, `tk new` and `tk ui` highlight, as jj does for
 change IDs, the shortest prefix of its letters that no other ticket shares, which
 any command accepts in place of the full name. As jj passes over hidden

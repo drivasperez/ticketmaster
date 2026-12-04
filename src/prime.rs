@@ -2,6 +2,7 @@
 //! context, such as a Claude Code `SessionStart` hook prints, so the agent
 //! starts knowing the state of the work instead of listing every ticket.
 
+use crate::config::Config;
 use crate::folder::{Claim, Folder, Scope, Ticket};
 
 /// At most this many claimed tickets are listed; the rest are counted.
@@ -39,8 +40,24 @@ pub fn summary_at(folder: &Folder, now: jiff::Timestamp) -> anyhow::Result<Strin
     ready.sort_by_key(|t| c.priority_rank(t.priority.as_deref()));
     let blocked = folder.blocked()?;
 
-    let mut out = format!("# Tickets: {}\n\n", c.prefix);
+    // A folder without a prefix goes by its directory's name.
+    let title = if c.prefix.is_empty() {
+        folder
+            .dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        c.prefix.clone()
+    };
+    let mut out = format!("# Tickets: {title}\n\n");
     out.push_str(&format!("Folder: {}\n", folder.dir.display()));
+    if !c.prefix.is_empty() {
+        out.push_str(&format!(
+            "Names here leave out the prefix: `kqzv` is `{}-kqzv`, as you should write it outside tk.\n",
+            c.prefix
+        ));
+    }
     let closed: Vec<&String> = c.statuses.iter().filter(|s| c.closed.contains(s)).collect();
     out.push_str(&format!(
         "Statuses: {} (closed: {}; new: {}; claimed: {}). Kinds: {}.",
@@ -71,7 +88,7 @@ pub fn summary_at(folder: &Folder, now: jiff::Timestamp) -> anyhow::Result<Strin
         &claims,
         CLAIMED_MAX,
         "tk claims",
-        claim_line,
+        |claim: &Claim| claim_line(c, claim),
     );
     section(
         &mut out,
@@ -79,7 +96,7 @@ pub fn summary_at(folder: &Folder, now: jiff::Timestamp) -> anyhow::Result<Strin
         &ready,
         READY_MAX,
         "tk ready",
-        |t: &Ticket| ticket_line(t),
+        |t: &Ticket| ticket_line(c, t),
     );
     section(
         &mut out,
@@ -87,7 +104,7 @@ pub fn summary_at(folder: &Folder, now: jiff::Timestamp) -> anyhow::Result<Strin
         &blocked,
         BLOCKED_MAX,
         "tk blocked",
-        |(t, by): &(Ticket, Vec<String>)| format!("{} ← {}", ticket_line(t), by.join(", ")),
+        |(t, by): &(Ticket, Vec<String>)| format!("{} ← {}", ticket_line(c, t), c.bare_list(by)),
     );
 
     out.push_str(
@@ -134,9 +151,9 @@ fn join(items: &[&String]) -> String {
         .join(", ")
 }
 
-/// `ID [priority] kind: Title`.
-fn ticket_line(t: &Ticket) -> String {
-    let mut s = t.id.clone();
+/// `ID [priority] kind: Title`, the name bare.
+fn ticket_line(config: &Config, t: &Ticket) -> String {
+    let mut s = config.bare(&t.id).to_owned();
     for part in [t.priority.as_deref(), t.kind.as_deref()]
         .into_iter()
         .flatten()
@@ -147,8 +164,9 @@ fn ticket_line(t: &Ticket) -> String {
     format!("{s}: {}", t.title)
 }
 
-/// `ID by NAME since WHEN: Title`, marked when it looks abandoned.
-fn claim_line(c: &Claim) -> String {
+/// `ID by NAME since WHEN: Title`, marked when it looks abandoned, the name
+/// bare.
+fn claim_line(config: &Config, c: &Claim) -> String {
     let t = &c.ticket;
     let since = t
         .claimed
@@ -158,7 +176,7 @@ fn claim_line(c: &Claim) -> String {
     let stale = if c.stale { " (stale)" } else { "" };
     format!(
         "{} by {}{since}{stale}: {}",
-        t.id,
+        config.bare(&t.id),
         t.assignee.as_deref().unwrap_or("-"),
         t.title
     )
@@ -167,7 +185,7 @@ fn claim_line(c: &Claim) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{self, Config};
+    use crate::config;
 
     fn folder(dir: &std::path::Path, config: &Config) -> Folder {
         std::fs::write(dir.join(config::FILE), toml::to_string(config).unwrap()).unwrap();
@@ -220,17 +238,18 @@ mod tests {
         let want = format!(
             "# Tickets: DCV\n\n\
              Folder: {}\n\
+             Names here leave out the prefix: `kqzv` is `DCV-kqzv`, as you should write it outside tk.\n\
              Statuses: draft, todo, doing, done (closed: done; new: todo; claimed: doing). \
              Kinds: bug, feature, design. Priorities, most important first: p0, p1.\n\
              5 open: 2 claimed, 2 ready, 1 blocked.\n\
              \n## Claimed\n\n\
-             - DCV-kkkk by claude-2 since 2026-12-03T12:00:00Z: Claimed\n\
-             - DCV-llll by claude-3 since 2026-11-01T00:00:00Z (stale): Old claim\n\
+             - kkkk by claude-2 since 2026-12-03T12:00:00Z: Claimed\n\
+             - llll by claude-3 since 2026-11-01T00:00:00Z (stale): Old claim\n\
              \n## Ready\n\n\
-             - DCV-nnnn p0 feature: More important\n\
-             - DCV-mmmm p1 feature: Less important\n\
+             - nnnn p0 feature: More important\n\
+             - mmmm p1 feature: Less important\n\
              \n## Blocked\n\n\
-             - DCV-oooo feature: Waiting ← DCV-mmmm\n\
+             - oooo feature: Waiting ← mmmm\n\
              \nClaim a ticket with `tk claim ID --as NAME` before starting on it, and record \
              progress with `tk note`. Run `tk skill` for how to use tk.\n",
             folder.dir.display()
@@ -246,6 +265,19 @@ mod tests {
         assert!(got.contains("0 open: 0 claimed, 0 ready, 0 blocked.\n"));
         assert!(!got.contains("##"), "{got}");
         assert!(!got.contains("Priorities"), "{got}");
+    }
+
+    #[test]
+    fn a_folder_without_a_prefix_goes_by_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let tickets = dir.path().join("Tickets");
+        std::fs::create_dir(&tickets).unwrap();
+        let folder = folder(&tickets, &Config::starter(""));
+        note(&tickets, "kkkk Ready one", "status: todo\n");
+        let got = summary_at(&folder, jiff::Timestamp::now()).unwrap();
+        assert!(got.starts_with("# Tickets: Tickets\n"), "{got}");
+        assert!(!got.contains("leave out the prefix"), "{got}");
+        assert!(got.contains("- kkkk feature: Ready one\n"), "{got}");
     }
 
     #[test]

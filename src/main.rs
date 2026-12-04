@@ -126,7 +126,9 @@ enum Command {
     },
     /// Make the current (or --dir) directory a ticket folder
     Init {
-        /// What ticket names start with, such as DCV
+        /// What ticket names start with, such as DCV, or "" for a folder
+        /// whose names never leave it (its names and files are just the
+        /// letters)
         #[arg(long)]
         prefix: String,
     },
@@ -328,8 +330,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             } else {
                 println!("{}", shorts.paint_path(&t.path, &t.id, Color::detect()));
                 print!("{text}");
-                print!("{}", children_section(&children));
-                print!("{}", blockers_section(&blockers, &blocks));
+                print!("{}", children_section(&children, &folder.config));
+                print!("{}", blockers_section(&blockers, &blocks, &folder.config));
             }
         }
         Command::New {
@@ -401,7 +403,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let set = folder.set(&ticket, &fields)?;
             for c in &set.changes {
                 let from = c.from.as_deref().unwrap_or("(none)");
-                println!("{} {}: {from} → {}", set.ticket.id, c.field, c.to);
+                println!(
+                    "{} {}: {from} → {}",
+                    folder.config.bare(&set.ticket.id),
+                    c.field,
+                    c.to
+                );
             }
         }
         Command::Note {
@@ -420,7 +427,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 bail!(NOTE_AUTHOR);
             };
             let t = folder.note(&ticket, &author, &text, &ticketmaster::folder::note_stamp())?;
-            println!("{} {}", t.id, t.path.display());
+            println!("{} {}", folder.config.bare(&t.id), t.path.display());
         }
         Command::Doctor { fix, json } => {
             let folder = open()?;
@@ -499,15 +506,23 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Block { ticket, blocker } => {
             let folder = open()?;
             let t = folder.block(&ticket, &blocker)?;
-            println!("{} is blocked by {}", t.id, t.blocked_by.join(", "));
+            println!(
+                "{} is blocked by {}",
+                folder.config.bare(&t.id),
+                folder.config.bare_list(&t.blocked_by)
+            );
         }
         Command::Unblock { ticket, blocker } => {
             let folder = open()?;
             let t = folder.unblock(&ticket, &blocker)?;
+            let name = folder.config.bare(&t.id);
             if t.blocked_by.is_empty() {
-                println!("{} is blocked by nothing", t.id);
+                println!("{name} is blocked by nothing");
             } else {
-                println!("{} is blocked by {}", t.id, t.blocked_by.join(", "));
+                println!(
+                    "{name} is blocked by {}",
+                    folder.config.bare_list(&t.blocked_by)
+                );
             }
         }
         Command::Claim {
@@ -539,7 +554,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 .unwrap_or_default();
             println!(
                 "{} claimed by {}{from}: {}",
-                c.ticket.id,
+                folder.config.bare(&c.ticket.id),
                 c.ticket.assignee.as_deref().unwrap_or(""),
                 c.ticket.path.display()
             );
@@ -552,7 +567,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let r = folder.release(&ticket, &author, &ticketmaster::folder::note_stamp())?;
             println!(
                 "{} released by {} from {}; it's {}",
-                r.ticket.id,
+                folder.config.bare(&r.ticket.id),
                 author.trim(),
                 r.from,
                 r.ticket.status.as_deref().unwrap_or("-")
@@ -564,7 +579,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&claims)?);
             } else {
-                print!("{}", claims_table(&claims));
+                print!("{}", claims_table(&claims, &folder.config));
             }
         }
         Command::Prime { hook: true } => print!("{}", ticketmaster::prime::HOOK),
@@ -574,7 +589,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Adopt { path, kind } => {
             let folder = open()?;
             let t = folder.adopt(&path, kind.as_deref(), &mut id::draw)?;
-            println!("{} {}", t.id, t.path.display());
+            println!("{} {}", folder.config.bare(&t.id), t.path.display());
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -617,7 +632,7 @@ fn print_table(tickets: &[Ticket], config: &Config, shorts: &Shorts, color: Colo
 /// them after the status.
 fn table(tickets: &[Ticket], config: &Config, shorts: &Shorts, color: Color) -> String {
     let w = |f: &dyn Fn(&Ticket) -> usize| tickets.iter().map(f).max().unwrap_or(0);
-    let id_w = w(&|t| t.id.len());
+    let id_w = w(&|t| shorts.bare(&t.id).len());
     let status_w = w(&|t| t.status.as_deref().unwrap_or("-").len());
     let kind_w = w(&|t| t.kind.as_deref().unwrap_or("-").len());
     let priority_w = w(&|t| t.priority.as_deref().unwrap_or("-").len());
@@ -629,7 +644,7 @@ fn table(tickets: &[Ticket], config: &Config, shorts: &Shorts, color: Color) -> 
             format!("{:priority_w$}  ", t.priority.as_deref().unwrap_or("-"))
         };
         // Pad by the name's own width; colour codes take no room.
-        let pad = " ".repeat(id_w - t.id.len());
+        let pad = " ".repeat(id_w - shorts.bare(&t.id).len());
         out.push_str(&format!(
             "{}{pad}  {:status_w$}  {priority}{:kind_w$}  {}\n",
             shorts.paint(&t.id, color),
@@ -641,13 +656,18 @@ fn table(tickets: &[Ticket], config: &Config, shorts: &Shorts, color: Color) -> 
     out
 }
 
-/// What `tk show` prints after a parent's note: each child's name, status
-/// and title, indented under a heading. Nothing for a ticket with none.
-fn children_section(children: &[Ticket]) -> String {
+/// What `tk show` prints after a parent's note: each child's bare name,
+/// status and title, indented under a heading. Nothing for a ticket with
+/// none.
+fn children_section(children: &[Ticket], config: &Config) -> String {
     if children.is_empty() {
         return String::new();
     }
-    let id_w = children.iter().map(|t| t.id.len()).max().unwrap_or(0);
+    let id_w = children
+        .iter()
+        .map(|t| config.bare(&t.id).len())
+        .max()
+        .unwrap_or(0);
     let status_w = children
         .iter()
         .map(|t| t.status.as_deref().unwrap_or("-").len())
@@ -657,7 +677,7 @@ fn children_section(children: &[Ticket]) -> String {
     for t in children {
         out.push_str(&format!(
             "  {:id_w$}  {:status_w$}  {}\n",
-            t.id,
+            config.bare(&t.id),
             t.status.as_deref().unwrap_or("-"),
             t.title
         ));
@@ -677,21 +697,26 @@ fn blockers_of(t: &Ticket, all: &[Ticket]) -> Vec<(String, Option<Ticket>)> {
 }
 
 /// What `tk show` prints after a ticket's children: what it waits on and
-/// what waits on it, each with its status. Nothing for a ticket with neither.
-fn blockers_section(blockers: &[(String, Option<Ticket>)], blocks: &[Ticket]) -> String {
+/// what waits on it, each with its status, by bare name. Nothing for a
+/// ticket with neither.
+fn blockers_section(
+    blockers: &[(String, Option<Ticket>)],
+    blocks: &[Ticket],
+    config: &Config,
+) -> String {
     let rows: Vec<(&str, &str, &str)> = blockers
         .iter()
         .map(|(name, t)| match t {
             Some(t) => (
-                t.id.as_str(),
+                config.bare(&t.id),
                 t.status.as_deref().unwrap_or("-"),
                 t.title.as_str(),
             ),
-            None => (name.as_str(), "-", "(no such ticket)"),
+            None => (config.bare(name), "-", "(no such ticket)"),
         })
         .chain(blocks.iter().map(|t| {
             (
-                t.id.as_str(),
+                config.bare(&t.id),
                 t.status.as_deref().unwrap_or("-"),
                 t.title.as_str(),
             )
@@ -727,15 +752,15 @@ fn blocked_table(
     table(&tickets, config, shorts, color)
         .lines()
         .zip(blocked)
-        .map(|(row, (_, by))| format!("{row}  ← {}\n", by.join(", ")))
+        .map(|(row, (_, by))| format!("{row}  ← {}\n", config.bare_list(by)))
         .collect()
 }
 
-/// What `tk claims` prints: each claim's name, holder, when it was claimed
-/// and title, then its last note indented below.
-fn claims_table(claims: &[Claim]) -> String {
+/// What `tk claims` prints: each claim's bare name, holder, when it was
+/// claimed and title, then its last note indented below.
+fn claims_table(claims: &[Claim], config: &Config) -> String {
     let w = |f: &dyn Fn(&Claim) -> usize| claims.iter().map(f).max().unwrap_or(0);
-    let id_w = w(&|c| c.ticket.id.len());
+    let id_w = w(&|c| config.bare(&c.ticket.id).len());
     let who_w = w(&|c| c.ticket.assignee.as_deref().unwrap_or("").len());
     let when_w = w(&|c| c.ticket.claimed.as_deref().unwrap_or("-").len());
     let mut out = String::new();
@@ -743,7 +768,7 @@ fn claims_table(claims: &[Claim]) -> String {
         let stale = if c.stale { "  (stale)" } else { "" };
         out.push_str(&format!(
             "{:id_w$}  {:who_w$}  {:when_w$}  {}{stale}\n",
-            c.ticket.id,
+            config.bare(&c.ticket.id),
             c.ticket.assignee.as_deref().unwrap_or(""),
             c.ticket.claimed.as_deref().unwrap_or("-"),
             c.ticket.title,
@@ -795,13 +820,27 @@ mod tests {
         let mut config = Config::starter("DCV");
         assert_eq!(
             table(&tickets, &config),
-            "DCV-kkkk  todo  bug  Title\nDCV-llll  todo  bug  Title\n"
+            "kkkk  todo  bug  Title\nllll  todo  bug  Title\n"
         );
         config.priorities = vec!["p0".into(), "p1".into()];
         assert_eq!(
             table(&tickets, &config),
-            "DCV-kkkk  todo  p0  bug  Title\nDCV-llll  todo  -   bug  Title\n"
+            "kkkk  todo  p0  bug  Title\nllll  todo  -   bug  Title\n"
         );
+    }
+
+    #[test]
+    fn json_keeps_full_names_where_the_table_shows_them_bare() {
+        let tickets = tickets();
+        let config = Config::starter("DCV");
+        let shorts = Shorts::new(&config, &tickets);
+        let v = with_short(&tickets[0], &shorts).unwrap();
+        assert_eq!(v["id"], "DCV-kkkk");
+        assert_eq!(v["short"], "k");
+        assert!(v["path"].as_str().unwrap().ends_with("DCV-kkkk Title.md"));
+        let table = table(&tickets, &config, &shorts, Color::Off);
+        assert!(table.starts_with("kkkk  "), "{table}");
+        assert!(!table.contains("DCV-"), "{table}");
     }
 
     #[test]
@@ -831,10 +870,13 @@ mod tests {
         );
         let folder = Folder::open(dir.path()).unwrap();
         assert_eq!(
-            children_section(&folder.children("DCV-kkkk").unwrap()),
-            "\nChildren:\n  DCV-llll  todo  Review page\n  DCV-mmmm  done  Threads\n"
+            children_section(&folder.children("DCV-kkkk").unwrap(), &folder.config),
+            "\nChildren:\n  llll  todo  Review page\n  mmmm  done  Threads\n"
         );
-        assert_eq!(children_section(&folder.children("DCV-llll").unwrap()), "");
+        assert_eq!(
+            children_section(&folder.children("DCV-llll").unwrap(), &folder.config),
+            ""
+        );
     }
 
     #[test]
@@ -868,18 +910,22 @@ mod tests {
         assert_eq!(
             blockers_section(
                 &blockers_of(&middle, &all),
-                &folder.blocks(&middle.id).unwrap()
+                &folder.blocks(&middle.id).unwrap(),
+                &folder.config
             ),
-            "\nBlocked by:\n  DCV-kkkk  done  Base\n  DCV-zzzz  -     (no such ticket)\n\nBlocks:\n  DCV-mmmm  todo  Top\n"
+            "\nBlocked by:\n  kkkk  done  Base\n  zzzz  -     (no such ticket)\n\nBlocks:\n  mmmm  todo  Top\n"
         );
         let base = folder.find("kkkk").unwrap();
-        assert_eq!(blockers_section(&blockers_of(&base, &all), &[]), "");
+        assert_eq!(
+            blockers_section(&blockers_of(&base, &all), &[], &folder.config),
+            ""
+        );
 
         let shorts = Shorts::new(&folder.config, &all);
         let blocked = folder.blocked().unwrap();
         assert_eq!(
             blocked_table(&blocked, &folder.config, &shorts, Color::Off),
-            "DCV-llll  todo  -  Middle  ← DCV-zzzz\nDCV-mmmm  todo  -  Top  ← DCV-llll\n"
+            "llll  todo  -  Middle  ← zzzz\nmmmm  todo  -  Top  ← llll\n"
         );
     }
 
@@ -915,8 +961,8 @@ mod tests {
         let folder = Folder::open(dir.path()).unwrap();
         let now: jiff::Timestamp = "2026-12-04T00:00:00Z".parse().unwrap();
         assert_eq!(
-            claims_table(&folder.claims_at(now).unwrap()),
-            "DCV-kkkk  claude-2  2026-12-01T00:00:00Z  Job  (stale)\n          last note: 2026-12-01 09:00 claude-2: Started.\n"
+            claims_table(&folder.claims_at(now).unwrap(), &folder.config),
+            "kkkk  claude-2  2026-12-01T00:00:00Z  Job  (stale)\n      last note: 2026-12-01 09:00 claude-2: Started.\n"
         );
     }
 }

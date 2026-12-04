@@ -416,14 +416,18 @@ impl Folder {
             .filter(|&i| !self.config.is_closed(prefixed[i].status.as_deref()))
             .collect();
         match prefixed.len() {
-            0 => bail!("no ticket {reference} in {}", self.dir.display()),
+            0 => bail!(
+                "no ticket {} in {}",
+                self.config.bare(reference),
+                self.dir.display()
+            ),
             1 => Ok(prefixed.remove(0)),
             _ if open.len() == 1 => Ok(prefixed.remove(open[0])),
             n => {
                 prefixed.sort_by_key(|t| id::natural(&t.id));
                 let candidates: Vec<String> = prefixed
                     .iter()
-                    .map(|t| format!("  {} {}", t.id, t.title))
+                    .map(|t| format!("  {} {}", self.config.bare(&t.id), t.title))
                     .collect();
                 bail!(
                     "{reference} could be any of {n} tickets; type more of the name:\n{}",
@@ -543,7 +547,7 @@ impl Folder {
 
     fn fresh_id(&self, taken: &[String], draw: Draw) -> String {
         loop {
-            let name = format!("{}-{}", self.config.prefix, draw());
+            let name = id::join(&self.config.prefix, &draw());
             if !taken.contains(&name.to_ascii_lowercase()) {
                 return name;
             }
@@ -660,8 +664,8 @@ impl Folder {
             if id.eq_ignore_ascii_case(&ticket.id) {
                 bail!(
                     "{} is part of {}, so it can't be its parent",
-                    parent.id,
-                    ticket.id
+                    self.config.bare(&parent.id),
+                    self.config.bare(&ticket.id)
                 );
             }
             steps += 1;
@@ -765,7 +769,6 @@ impl Folder {
             .iter()
             .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
             .collect();
-        let ticket_link = format!("{}-", self.config.prefix);
         for t in &tickets {
             // A parent that names no ticket is reported once, as that.
             let missing_parent = t
@@ -798,7 +801,9 @@ impl Folder {
                 {
                     continue;
                 }
-                if target.starts_with(&ticket_link) && !stems.iter().any(|s| s == target) {
+                if first.is_some_and(|w| id::is_name(&self.config.prefix, w))
+                    && !stems.iter().any(|s| s == target)
+                {
                     problems.push(Problem::BrokenLink {
                         path: t.path.clone(),
                         target: target.to_owned(),
@@ -876,7 +881,7 @@ impl Folder {
             let named = stem
                 .split(' ')
                 .next()
-                .filter(|w| id::suffix(&self.config.prefix, w) != *w)
+                .filter(|w| id::is_name(&self.config.prefix, w))
                 .filter(|w| !taken.contains(&w.to_ascii_lowercase()))
                 .map(str::to_owned);
             let name = named.unwrap_or_else(|| self.fresh_id(&taken, draw));
@@ -1065,7 +1070,7 @@ impl Folder {
         let ticket = self.find(reference)?;
         let blocker = self.find(blocker)?;
         if ticket.id.eq_ignore_ascii_case(&blocker.id) {
-            bail!("{} can't block itself", ticket.id);
+            bail!("{} can't block itself", self.config.bare(&ticket.id));
         }
         let tickets = self.scan()?.tickets;
         // Walk what the blocker waits on; reaching the ticket is a circle.
@@ -1075,8 +1080,8 @@ impl Folder {
             if id.eq_ignore_ascii_case(&ticket.id) {
                 bail!(
                     "{} already waits on {}, so it can't block it",
-                    blocker.id,
-                    ticket.id
+                    self.config.bare(&blocker.id),
+                    self.config.bare(&ticket.id)
                 );
             }
             if seen.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
@@ -1119,7 +1124,11 @@ impl Folder {
             .cloned()
             .collect();
         if kept.len() == items.len() {
-            bail!("{} isn't blocked by {name}", ticket.id);
+            bail!(
+                "{} isn't blocked by {}",
+                self.config.bare(&ticket.id),
+                self.config.bare(&name)
+            );
         }
         let text = if kept.is_empty() {
             note::remove_field(&text, BLOCKED_BY)
@@ -1152,7 +1161,7 @@ impl Folder {
         if self.config.is_closed(ticket.status.as_deref()) {
             bail!(
                 "{} is {}; only open tickets can be claimed",
-                ticket.id,
+                self.config.bare(&ticket.id),
                 ticket.status.as_deref().unwrap_or("closed")
             );
         }
@@ -1160,7 +1169,7 @@ impl Folder {
             Some(holder) if holder != name => match steal {
                 Steal::No => bail!(
                     "{} is claimed by {holder}{}; pick another with `tk ready`, or take it with `tk claim --steal` if it was abandoned",
-                    ticket.id,
+                    self.config.bare(&ticket.id),
                     ticket
                         .claimed
                         .as_deref()
@@ -1177,8 +1186,8 @@ impl Folder {
             if !open.is_empty() {
                 bail!(
                     "{} waits on {}, still open; pick another with `tk ready`, or claim it anyway with --force",
-                    ticket.id,
-                    open.join(", ")
+                    self.config.bare(&ticket.id),
+                    self.config.bare_list(&open)
                 );
             }
         }
@@ -1212,11 +1221,11 @@ impl Folder {
         if self.config.is_closed(ticket.status.as_deref()) {
             bail!(
                 "{} is closed; its assignee stays as a record of who did it",
-                ticket.id
+                self.config.bare(&ticket.id)
             );
         }
         let Some(holder) = ticket.assignee.clone() else {
-            bail!("{} isn't claimed", ticket.id);
+            bail!("{} isn't claimed", self.config.bare(&ticket.id));
         };
         let mut text = fs::read_to_string(&ticket.path)?;
         if ticket.status.as_deref() == Some(self.config.claimed_status()) {
@@ -1404,8 +1413,8 @@ fn stem(path: &Path) -> String {
 /// `Review mode`.
 fn strip_name<'a>(stem: &'a str, prefix: &str) -> &'a str {
     match stem.split_once(' ') {
-        Some((first, rest)) if id::suffix(prefix, first) != first => rest.trim(),
-        None if id::suffix(prefix, stem) != stem => "",
+        Some((first, rest)) if id::is_name(prefix, first) => rest.trim(),
+        None if id::is_name(prefix, stem) => "",
         _ => stem,
     }
 }
@@ -1846,8 +1855,8 @@ mod tests {
             .unwrap();
         let e = folder.find("kq").unwrap_err().to_string();
         assert!(e.contains("could be any of 2"), "{e}");
-        assert!(e.contains("DCV-kqab Two"), "{e}");
-        assert!(e.contains("DCV-kqzv One"), "{e}");
+        assert!(e.contains("\n  kqab Two"), "{e}");
+        assert!(e.contains("\n  kqzv One"), "{e}");
     }
 
     #[test]
@@ -1872,7 +1881,7 @@ mod tests {
         ticket(&folder, "DCV-kqef Also open", "draft", "");
         let e = folder.find("kq").unwrap_err().to_string();
         assert!(e.contains("could be any of 4"), "{e}");
-        assert!(e.contains("DCV-kqab Closed"), "{e}");
+        assert!(e.contains("\n  kqab Closed"), "{e}");
         // So are closed ones alone.
         assert!(folder.find("kqa").is_ok());
         let (_d2, folder) = self::folder();
@@ -2258,6 +2267,73 @@ mod tests {
         assert!(text.contains("tags:\n  - dcv/ticket\n"), "{text}");
         assert!(text.ends_with("---\nAn idea.\n"));
         assert!(folder.problems().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_folder_without_a_prefix_makes_finds_links_and_fixes_bare_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(crate::config::FILE),
+            toml::to_string(&Config::starter("")).unwrap(),
+        )
+        .unwrap();
+        let folder = Folder::open(dir.path()).unwrap();
+        let base = folder
+            .create(&new("Base", "bug"), &mut draws(&["kqzv"]))
+            .unwrap();
+        assert_eq!(base.id, "kqzv");
+        assert_eq!(base.title, "Base");
+        assert_eq!(base.path.file_name().unwrap(), "kqzv Base.md");
+        let top = folder
+            .create(
+                &NewTicket {
+                    parent: Some("kq"),
+                    ..new("Top", "feature")
+                },
+                &mut draws(&["lmno"]),
+            )
+            .unwrap();
+        assert_eq!(top.parent.as_deref(), Some("kqzv"));
+        assert_eq!(folder.find("KQZV").unwrap().id, "kqzv");
+        assert_eq!(folder.find("l").unwrap().id, "lmno");
+        folder.block("lmno", "kqzv").unwrap();
+        assert_eq!(folder.find("lmno").unwrap().blocked_by, ["kqzv"]);
+        assert_eq!(folder.blocked().unwrap()[0].0.id, "lmno");
+        assert_eq!(folder.problems().unwrap(), []);
+
+        // A broken link to a bare name is reported, and a link to a
+        // note that isn't a ticket is left alone.
+        fs::write(
+            dir.path().join("mmmm Linker.md"),
+            "---\nid: mmmm\nstatus: todo\nkind: bug\n---\nSee [[nnnn Gone]] and [[Post mortem]].\n",
+        )
+        .unwrap();
+        let problems = folder.problems().unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            matches!(&problems[0], Problem::BrokenLink { target, .. } if target == "nnnn Gone")
+        );
+        fs::remove_file(dir.path().join("mmmm Linker.md")).unwrap();
+
+        // Strays: one named like a ticket keeps its name, one titled with
+        // a word that isn't a name gets a fresh one and keeps its title.
+        fs::write(dir.path().join("pppp Named.md"), "Text.\n").unwrap();
+        fs::write(dir.path().join("Post mortem.md"), "Text.\n").unwrap();
+        folder.fix(&mut draws(&["qqqq"])).unwrap();
+        assert!(dir.path().join("pppp Named.md").exists());
+        assert!(dir.path().join("qqqq Post mortem.md").exists());
+        assert_eq!(folder.problems().unwrap(), []);
+
+        // Adopting a note named for another folder keeps its title.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let stray = elsewhere.path().join("rrrr Review Mode.md");
+        fs::write(&stray, "Batch sending.\n").unwrap();
+        let t = folder
+            .adopt(&stray, Some("feature"), &mut draws(&["ssss"]))
+            .unwrap();
+        assert_eq!(t.id, "ssss");
+        assert_eq!(t.path.file_name().unwrap(), "ssss Review Mode.md");
+        assert_eq!(folder.problems().unwrap(), []);
     }
 
     #[test]
@@ -2790,7 +2866,7 @@ mod tests {
             .unwrap();
         let before = fs::read_to_string(&t.path).unwrap();
         let err = folder.release("kkkk", "a", "T").unwrap_err();
-        assert!(err.to_string().contains("DCV-kkkk isn't claimed"), "{err}");
+        assert!(err.to_string().contains("kkkk isn't claimed"), "{err}");
         assert_eq!(fs::read_to_string(&t.path).unwrap(), before);
         // Releasing needs a name too.
         folder
@@ -2838,10 +2914,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         // It names the open blocker only.
-        assert!(
-            err.contains("DCV-llll waits on DCV-kkkk, still open"),
-            "{err}"
-        );
+        assert!(err.contains("llll waits on kkkk, still open"), "{err}");
         assert!(!err.contains("DCV-mmmm"), "{err}");
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
         let c = folder
