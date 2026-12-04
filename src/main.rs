@@ -169,6 +169,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print a short summary of the work for an agent's context
+    Prime {
+        /// Print the Claude Code settings that run `tk prime` at session start
+        #[arg(long)]
+        hook: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -530,6 +536,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 print!("{}", claims_table(&claims));
             }
         }
+        Command::Prime { hook: true } => print!("{}", ticketmaster::prime::HOOK),
+        Command::Prime { hook: false } => print!("{}", ticketmaster::prime::summary(&open()?)?),
         Command::Adopt { path, kind } => {
             let folder = open()?;
             let t = folder.adopt(&path, kind.as_deref(), &mut id::draw)?;

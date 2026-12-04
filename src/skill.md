@@ -34,7 +34,16 @@ tk blocked                      # open tickets waiting on an open blocker, and w
 tk doctor                       # report duplicate ids, notes with no id, bad statuses, broken links,
                                 # missing blockers, circles of blockers, and claims gone quiet
 tk config                       # the folder's prefix, statuses, kinds and priorities
+tk prime                        # a short summary: rules, claims, top ready, blocked
+tk prime --hook                 # the Claude Code settings that run tk prime at session start
 ```
+
+`tk prime` prints a markdown summary of the folder under about 40 lines:
+its statuses and kinds, who holds what, the ten most important ready
+tickets and what's blocked. A Claude Code `SessionStart` hook that runs it
+starts each session knowing the state of the work. `tk prime --hook`
+prints that hook's settings; put them in the project's
+`.claude/settings.json` if the user wants it. tk never edits settings itself.
 
 A folder may list `priorities` in its config, most important first. There,
 `tk new --priority P` and `tk set DCV-kqzv priority=P` take one of them, new

@@ -20,6 +20,7 @@ tk claim DCV-kqzv --as claude-2 # or TK_AS; fails if someone else holds it
 tk release DCV-kqzv
 tk claims                       # who holds what, since when, last note
 tk doctor
+tk prime                        # a short summary for an agent's context
 tk skill                        # instructions for agents
 ```
 
@@ -77,4 +78,21 @@ automatically.
 ```toml
 claimed_status = "doing"        # default: the first open status after new_status
 stale_claim = "24h"             # the default; "2d", "36h" and so on
+```
+
+`tk prime` prints a markdown summary for an agent starting work: the
+folder's statuses and kinds, the claims, the ten most important ready
+tickets and the blocked ones, kept under about 40 lines however big the
+folder. Run it from a Claude Code `SessionStart` hook so each session starts
+with it; `tk prime --hook` prints the settings to put in the project's
+`.claude/settings.json` (tk doesn't edit them):
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "tk prime" }] }
+    ]
+  }
+}
 ```
