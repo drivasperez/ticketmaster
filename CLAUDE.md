@@ -26,12 +26,14 @@ provisional; when one complicates a change, ask whether it's still wanted.
   `replace_note`, which renames a temporary file over it.
 - Every command is non-interactive and takes `--json` where it prints data.
   Exit codes: 0 fine, 1 problems found, 2 usage or other error, 3 a claim
-  refused because someone holds the ticket or it waits on an open blocker.
+  refused because someone holds the ticket, it's offered to someone else or
+  it waits on an open blocker, 4 a `tk wait` that reached its `--timeout`.
 
 ## Layout
 
-One crate: the library (`config`, `folder`, `id`, `note`, and `ui`, the
-ratatui viewer behind `tk ui`) and the `tk` binary in `main.rs`. The viewer
+One crate: the library (`config`, `folder`, `id`, `note`, `watch`, which
+notices folder changes for `tk ui` and `tk wait`, and `ui`, the ratatui
+viewer behind `tk ui`) and the `tk` binary in `main.rs`. The viewer
 changes tickets only through `Folder`, and its state and key handling are
 tested with ratatui's `TestBackend`. The agent instructions `tk skill`
 prints are `src/skill.md`.

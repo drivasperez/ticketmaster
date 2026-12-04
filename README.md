@@ -33,6 +33,9 @@ tk ready --mine --as claude-2   # ready tickets plus those offered to claude-2
 tk claim DCV-kqzv --as claude-2 # or TK_AS; fails if someone else holds it, it's offered to someone else or a blocker is open
 tk release DCV-kqzv --as claude-2  # lets go of a claim, or withdraws an offer
 tk claims                       # who holds what, since when, last note
+tk wait --ready                 # block until something is ready, then list it; --timeout 30m exits 4
+tk wait --mine --unclaimed      # block until a ticket is offered to you (--as or TK_AS)
+tk wait --new                   # block until a ticket nobody has triaged appears
 tk doctor
 tk prime                        # a short summary for an agent's context
 tk ui                           # browse and change tickets in the terminal
@@ -136,6 +139,41 @@ marked `offered`.
 ```toml
 claimed_status = "doing"        # default: the first open status after new_status
 stale_claim = "24h"             # the default; "2d", "36h" and so on
+```
+
+`tk wait` blocks until at least one ticket matches, prints them as
+`tk list` does (or `--json`) and exits 0, so an agent can wait for work
+without polling by hand: a Claude Code agent runs it as a background
+command and is woken when it exits. The condition is a state, not an
+event, so nothing is missed between waits, and if something already
+matches it returns at once. `--ready` waits for what `tk ready` would list
+(with `--mine`, what's offered to you too). `--mine --unclaimed` waits for a
+ticket offered to you that you haven't claimed. `--new` waits for a ticket
+nobody has triaged: in `new_status`, with no assignee and, in a folder with
+priorities, no priority. With none of these it waits for any open ticket.
+`--status`, `--kind`, `--priority` and `--parent` narrow any of them, as in
+`tk list`. `--timeout 30m` gives up, printing nothing, with exit code 4;
+without it, `tk wait` waits for ever. It notices changes as `tk ui --watch`
+does, comparing the notes' modification times every half second, and reads
+every ticket again every 30 seconds regardless, since iCloud doesn't always
+change a note's time when it syncs one.
+
+A triage agent and several workers can share a folder like this:
+
+```sh
+# triage: give each new ticket a priority and offer it to a worker
+while tk wait --new; do
+  : # for each ticket listed: tk set ID priority=p1 assignee=worker-2,
+    # or status=draft with a question for the user
+done
+
+# a worker
+export TK_AS=worker-2
+while true; do
+  tk wait --ready --mine         # what's offered to worker-2, or else anything ready
+  : # tk claim ID (exit 3: someone was quicker), do the work,
+    # tk note ID "what changed", tk set ID status=done
+done
 ```
 
 `tk prime` prints a markdown summary for an agent starting work: the

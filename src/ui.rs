@@ -7,7 +7,7 @@
 //! line.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{
@@ -22,6 +22,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use crate::folder::{Draw, Folder, NewTicket, Ticket, Unreadable};
 use crate::recent::{self, Clock, Fade};
 use crate::short::Shorts;
+use crate::watch::{Signature, signature};
 
 /// Whether the viewer may change tickets. `tk ui --watch` is read-only, so
 /// a stray key on a dashboard changes nothing.
@@ -163,7 +164,7 @@ pub struct App {
     /// A line for the status bar, such as an error.
     message: Option<String>,
     /// What the folder looked like at the last scan, to notice changes.
-    seen: Vec<(PathBuf, Option<SystemTime>)>,
+    seen: Signature,
     /// Status changes made here, newest last, for `u` to take back.
     undo: Vec<Change>,
     /// How much of each ticket's name to type, to highlight it.
@@ -1271,23 +1272,6 @@ fn nest(tickets: &[Ticket], matched: &[usize], folded: &[String]) -> Vec<(usize,
             }
         }
     }
-    out
-}
-
-/// The folder's notes and when each last changed.
-fn signature(dir: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {
-    let mut out: Vec<_> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "md"))
-        .map(|p| {
-            let m = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
-            (p, m)
-        })
-        .collect();
-    out.sort();
     out
 }
 

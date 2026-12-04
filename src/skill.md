@@ -25,6 +25,11 @@ tk note DCV-kqzv --as claude-2 "Reproduced it; the lock fixes it."
                                 # or --body-file -; the author (--as or TK_AS) is required
 tk ready                        # tickets to pick up: past draft, unclaimed, unblocked, no open children; --json
 tk claims                       # who holds which open ticket, since when, and their last note
+tk wait --ready                 # block until something is ready, then list it as tk list does; --json
+tk wait --mine --unclaimed      # block until a ticket is offered to you
+tk wait --new                   # block until a ticket nobody has triaged appears
+                                # any wait: --status, --kind, --priority, --parent narrow it;
+                                # --timeout 30m gives up with exit code 4
 tk claim DCV-kqzv --as claude-2 # take it before starting (or TK_AS); fails if someone else holds
                                 # it or it waits on an open blocker (--force claims it anyway)
 tk release DCV-kqzv --as claude-2  # let go of one you stop working on; doing goes back to new
@@ -104,6 +109,26 @@ someone else is left out of your `tk ready`, and claiming it is refused
 with exit code 3; pick another. To offer a ticket, as a triage agent does,
 set `assignee` with `tk set ID assignee=NAME`, and withdraw the offer with
 `tk release`. `tk doctor` reports an offer nobody took within `stale_claim`.
+
+## Waiting for work
+
+When there's nothing for you, don't poll by hand: run `tk wait` as a
+background command and you're woken when it exits. It returns at once if
+something already matches, so nothing is missed between waits. It prints
+the matching tickets as `tk list` does (or `--json`) and exits 0, or exits
+4 at `--timeout` with nothing printed. `--new` means a ticket in the new
+status with no assignee and, where the folder has priorities, no priority.
+
+A triage agent waits with `tk wait --new`, and for each ticket it prints
+sets a priority (where the folder has them) and offers it to a worker with
+`tk set ID assignee=NAME`, or sets it to `draft` with a question for the
+user. Then it waits again.
+
+A worker sets `TK_AS`, then waits with `tk wait --mine --unclaimed` for an
+offer, or `tk wait --ready --mine` for an offer or any ready ticket. It
+claims one with `tk claim` (exit code 3 means someone was quicker: wait
+again), does the work, notes what changed, sets the ticket done and waits
+again.
 
 `tk doctor` reports a claim with no note for longer than `stale_claim` (24
 hours by default) as probably abandoned. Don't take one over unless the user

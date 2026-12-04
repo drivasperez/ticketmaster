@@ -10,3 +10,4 @@ pub mod prime;
 pub mod recent;
 pub mod short;
 pub mod ui;
+pub mod watch;

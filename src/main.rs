@@ -12,6 +12,7 @@ use ticketmaster::folder::{
 };
 use ticketmaster::id;
 use ticketmaster::short::{Color, Shorts};
+use ticketmaster::watch::{self, Claims, Condition, Query, TIMEOUT_EXIT, Timing};
 
 /// Tickets as markdown notes, safe for several agents at once.
 #[derive(Parser)]
@@ -195,6 +196,43 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Block until at least one ticket matches, then print them as `tk list`
+    /// does; exits 4 at --timeout, printing nothing
+    Wait {
+        /// Tickets `tk ready` would list (with --mine, those offered to you too)
+        #[arg(long, conflicts_with = "new")]
+        ready: bool,
+        /// Tickets nobody has triaged: in new_status, with no assignee and,
+        /// where the folder has priorities, no priority
+        #[arg(long)]
+        new: bool,
+        /// Only tickets assigned to --as (or TK_AS), held or offered
+        #[arg(long)]
+        mine: bool,
+        /// Only tickets nobody has claimed; with --mine, the ones offered to you
+        #[arg(long)]
+        unclaimed: bool,
+        /// Who you are, for --mine
+        #[arg(long = "as", env = "TK_AS")]
+        author: Option<String>,
+        /// Only tickets with this status (repeatable)
+        #[arg(long)]
+        status: Vec<String>,
+        /// Only tickets of this kind (repeatable)
+        #[arg(long)]
+        kind: Vec<String>,
+        /// Only tickets with this priority (repeatable)
+        #[arg(long)]
+        priority: Vec<String>,
+        /// Only the tickets that are part of this one
+        #[arg(long)]
+        parent: Option<String>,
+        /// Give up after this long, such as 30m, and exit 4. Default: wait for ever
+        #[arg(long)]
+        timeout: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Print a short summary of the work for an agent's context
     Prime {
         /// Print the Claude Code settings that run `tk prime` at session start
@@ -281,45 +319,24 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             json,
         } => {
             let folder = open()?;
-            let me = me(mine, author)?;
-            for p in &priority {
-                folder.config.check_priority(p)?;
-            }
-            let parent = parent.map(|p| folder.find(&p)).transpose()?;
             let scope = if all || !status.is_empty() {
                 Scope::All
             } else {
                 Scope::Open
             };
-            let tickets: Vec<Ticket> = folder
-                .list(scope)?
-                .into_iter()
-                .filter(|t| {
-                    status.is_empty() || t.status.as_ref().is_some_and(|s| status.contains(s))
-                })
-                .filter(|t| kind.is_empty() || t.kind.as_ref().is_some_and(|k| kind.contains(k)))
-                .filter(|t| {
-                    priority.is_empty() || t.priority.as_ref().is_some_and(|p| priority.contains(p))
-                })
-                .filter(|t| {
-                    parent.as_ref().is_none_or(|p| {
-                        t.parent
-                            .as_ref()
-                            .is_some_and(|tp| tp.eq_ignore_ascii_case(&p.id))
-                    })
-                })
-                .filter(|t| me.is_none() || t.assignee == me)
-                .collect();
-            let shorts = Shorts::of(&folder)?;
-            if json {
-                let tickets = tickets
-                    .iter()
-                    .map(|t| with_short(t, &shorts))
-                    .collect::<anyhow::Result<Vec<_>>>()?;
-                println!("{}", serde_json::to_string_pretty(&tickets)?);
-            } else {
-                print_table(&tickets, &folder.config, &shorts, Color::detect());
-            }
+            let query = query(
+                &folder,
+                Condition::Listed(scope),
+                Filters {
+                    status,
+                    kind,
+                    priority,
+                    parent,
+                },
+                me(mine, author)?,
+                Claims::Any,
+            )?;
+            print_tickets(&query.matches(&folder)?, &folder, json)?;
         }
         Command::Show { ticket, json } => {
             let folder = open()?;
@@ -492,17 +509,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Ready { mine, author, json } => {
             let folder = open()?;
             let me = me(mine, author)?;
-            let tickets = folder.ready_for(me.as_deref())?;
-            let shorts = Shorts::of(&folder)?;
-            if json {
-                let tickets = tickets
-                    .iter()
-                    .map(|t| with_short(t, &shorts))
-                    .collect::<anyhow::Result<Vec<_>>>()?;
-                println!("{}", serde_json::to_string_pretty(&tickets)?);
-            } else {
-                print_table(&tickets, &folder.config, &shorts, Color::detect());
-            }
+            print_tickets(&folder.ready_for(me.as_deref())?, &folder, json)?;
         }
         Command::Blocked { json } => {
             let folder = open()?;
@@ -605,6 +612,52 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 print!("{}", claims_table(&claims, &folder.config));
             }
         }
+        Command::Wait {
+            ready,
+            new,
+            mine,
+            unclaimed,
+            author,
+            status,
+            kind,
+            priority,
+            parent,
+            timeout,
+            json,
+        } => {
+            let folder = open()?;
+            let timeout = timeout.as_deref().map(watch::duration).transpose()?;
+            let condition = if ready {
+                Condition::Ready
+            } else if new {
+                Condition::New
+            } else if status.is_empty() {
+                Condition::Listed(Scope::Open)
+            } else {
+                Condition::Listed(Scope::All)
+            };
+            let claims = if unclaimed {
+                Claims::Unclaimed
+            } else {
+                Claims::Any
+            };
+            let query = query(
+                &folder,
+                condition,
+                Filters {
+                    status,
+                    kind,
+                    priority,
+                    parent,
+                },
+                me(mine, author)?,
+                claims,
+            )?;
+            let Some(tickets) = watch::wait(&folder, &query, timeout, Timing::DEFAULT)? else {
+                return Ok(ExitCode::from(TIMEOUT_EXIT));
+            };
+            print_tickets(&tickets, &folder, json)?;
+        }
         Command::Prime { hook: true } => print!("{}", ticketmaster::prime::HOOK),
         Command::Prime { hook: false } => {
             print!("{}", prime(cli.dir.as_deref(), &cwd, &folders)?)
@@ -616,6 +669,53 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The filters `tk list` and `tk wait` share, as given.
+struct Filters {
+    status: Vec<String>,
+    kind: Vec<String>,
+    priority: Vec<String>,
+    parent: Option<String>,
+}
+
+/// A query from the command line's filters, checking the priorities and
+/// finding the parent.
+fn query(
+    folder: &Folder,
+    condition: Condition,
+    filters: Filters,
+    mine: Option<String>,
+    claims: Claims,
+) -> anyhow::Result<Query> {
+    for p in &filters.priority {
+        folder.config.check_priority(p)?;
+    }
+    let parent = filters.parent.map(|p| folder.find(&p)).transpose()?;
+    Ok(Query {
+        condition,
+        statuses: filters.status,
+        kinds: filters.kind,
+        priorities: filters.priority,
+        parent: parent.map(|p| p.id),
+        mine,
+        claims,
+    })
+}
+
+/// Tickets as `tk list` prints them, or as JSON.
+fn print_tickets(tickets: &[Ticket], folder: &Folder, json: bool) -> anyhow::Result<()> {
+    let shorts = Shorts::of(folder)?;
+    if json {
+        let tickets = tickets
+            .iter()
+            .map(|t| with_short(t, &shorts))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        println!("{}", serde_json::to_string_pretty(&tickets)?);
+    } else {
+        print_table(tickets, &folder.config, &shorts, Color::detect());
+    }
+    Ok(())
 }
 
 /// Who `--mine` means: `--as` or TK_AS, trimmed, or nobody without

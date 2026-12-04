@@ -331,8 +331,8 @@ kryu claimed by claude-1: ~/notes/app/Tickets/APP-kryu Export a report as CSV.md
       </p>
       <p>
         Every command is non-interactive, and those that print data take <code>--json</code>.
-        Exit codes are 0 for fine, 1 for problems found, 2 for a mistake and 3 for a refused
-        claim.
+        Exit codes are 0 for fine, 1 for problems found, 2 for a mistake, 3 for a refused
+        claim and 4 for a <code>tk wait</code> that timed out.
       </p>
     </div>
 
@@ -374,6 +374,9 @@ kryu claimed by claude-1: ~/notes/app/Tickets/APP-kryu Export a report as CSV.md
 
         <dt>tk claims</dt>
         <dd>Who holds what, since when, and their last note</dd>
+
+        <dt>tk wait [--ready | --new | --mine --unclaimed]</dt>
+        <dd>Block until a ticket matches, then list it, so an agent waits for work in the background; <code>--timeout 30m</code> gives up with exit code 4</dd>
 
         <dt>tk prime</dt>
         <dd>A short summary of the work for an agent's context</dd>
