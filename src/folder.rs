@@ -55,6 +55,17 @@ pub struct NewTicket<'a> {
     pub parent: Option<&'a str>,
 }
 
+/// Whether a new ticket starts from its kind's template, or gets only the
+/// body and the folder's footer, as a kind with no template does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Template {
+    Use,
+    Skip,
+}
+
+/// Where a folder keeps its templates, one `<kind>.md` per kind.
+pub const TEMPLATES: &str = ".tk/templates";
+
 /// Which tickets `list` gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -276,8 +287,31 @@ impl Folder {
         }
     }
 
-    /// Makes a new ticket and returns it.
+    /// Makes a new ticket from its kind's template and returns it.
     pub fn create(&self, new: &NewTicket, draw: Draw) -> anyhow::Result<Ticket> {
+        self.create_with(new, Template::Use, draw)
+    }
+
+    /// The template for a kind: `.tk/templates/<kind>.md` if there is one,
+    /// else the config's `[templates]` entry.
+    pub fn template(&self, kind: &str) -> anyhow::Result<Option<String>> {
+        let path = self.dir.join(TEMPLATES).join(format!("{kind}.md"));
+        match fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                Ok(self.config.templates.get(kind).cloned())
+            }
+            Err(e) => Err(e).with_context(|| format!("can't read {}", path.display())),
+        }
+    }
+
+    /// Makes a new ticket and returns it, using its kind's template or not.
+    pub fn create_with(
+        &self,
+        new: &NewTicket,
+        template: Template,
+        draw: Draw,
+    ) -> anyhow::Result<Ticket> {
         self.config.check_kind(new.kind)?;
         let status = new.status.unwrap_or(&self.config.new_status);
         self.config.check_status(status)?;
@@ -296,6 +330,11 @@ impl Folder {
                 tags.push(tag.clone());
             }
         }
+        let template = match template {
+            Template::Use => self.template(new.kind)?,
+            Template::Skip => None,
+        }
+        .or_else(|| self.config.footer.clone());
         let _lock = Lock::take(&self.dir)?;
         let taken = self.taken()?;
         let name = self.fresh_id(&taken, draw);
@@ -317,18 +356,7 @@ impl Folder {
             }
         }
         text.push_str("---\n");
-        let body = new.body.trim();
-        if !body.is_empty() {
-            text.push_str(body);
-            text.push('\n');
-        }
-        if let Some(footer) = &self.config.footer {
-            if !body.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(footer.trim_end());
-            text.push('\n');
-        }
+        text.push_str(&fill(template.as_deref(), new.body));
         let path = self.dir.join(format!("{name} {title}.md"));
         let mut file = OpenOptions::new()
             .write(true)
@@ -851,6 +879,26 @@ impl Drop for Lock {
     }
 }
 
+/// A new ticket's text below its front matter: the template with `{body}`
+/// replaced by the body (only the first marker), or the body then the
+/// template when it has no marker.
+fn fill(template: Option<&str>, body: &str) -> String {
+    const MARKER: &str = "{body}";
+    let body = body.trim();
+    let text = match template {
+        Some(t) if t.contains(MARKER) => t.replacen(MARKER, body, 1),
+        Some(t) if !body.is_empty() => format!("{body}\n\n{}", t.trim_start_matches('\n')),
+        Some(t) => t.to_owned(),
+        None => body.to_owned(),
+    };
+    let text = text.trim_start_matches('\n').trim_end();
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!("{text}\n")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -919,6 +967,74 @@ mod tests {
         ));
         // The lock is gone afterwards.
         assert!(!folder.dir.join(LOCK).exists());
+    }
+
+    #[test]
+    fn the_body_fills_the_first_marker_or_goes_first() {
+        let t = "## Steps\n\n{body}\n\n## Expected\n\n{body}\n";
+        assert_eq!(
+            fill(Some(t), "Click.\n"),
+            "## Steps\n\nClick.\n\n## Expected\n\n{body}\n"
+        );
+        assert_eq!(fill(Some("{body}\n\n## Related\n"), ""), "## Related\n");
+        assert_eq!(
+            fill(Some("## Related\n\n- [[dcv]]"), "It breaks."),
+            "It breaks.\n\n## Related\n\n- [[dcv]]\n"
+        );
+        assert_eq!(fill(Some("## Related\n"), ""), "## Related\n");
+        assert_eq!(fill(None, " It breaks. \n"), "It breaks.\n");
+        assert_eq!(fill(None, ""), "");
+    }
+
+    #[test]
+    fn a_new_ticket_starts_from_its_kinds_template() {
+        let (_d, mut folder) = folder();
+        fs::create_dir_all(folder.dir.join(TEMPLATES)).unwrap();
+        fs::write(
+            folder.dir.join(TEMPLATES).join("bug.md"),
+            "## Steps\n\n{body}\n\n## Expected\n\n## Actual\n",
+        )
+        .unwrap();
+        folder.config.templates.insert(
+            "design".into(),
+            "The first deliverable is a design doc.".into(),
+        );
+        let text = |t: Ticket| {
+            let text = fs::read_to_string(&t.path).unwrap();
+            text.split_once("\n---\n").unwrap().1.to_owned()
+        };
+
+        let bug = NewTicket {
+            body: "Open the page.",
+            ..new("Broken", "bug")
+        };
+        let t = folder.create(&bug, &mut draws(&["aaaa"])).unwrap();
+        assert_eq!(
+            text(t),
+            "## Steps\n\nOpen the page.\n\n## Expected\n\n## Actual\n"
+        );
+
+        let design = NewTicket {
+            body: "A new page.",
+            ..new("Page", "design")
+        };
+        let t = folder.create(&design, &mut draws(&["bbbb"])).unwrap();
+        assert_eq!(
+            text(t),
+            "A new page.\n\nThe first deliverable is a design doc.\n"
+        );
+
+        // A kind with no template gets the footer, and so does skipping it.
+        let feature = NewTicket {
+            body: "Wanted.",
+            ..new("Thing", "feature")
+        };
+        let t = folder.create(&feature, &mut draws(&["cccc"])).unwrap();
+        assert_eq!(text(t), "Wanted.\n\n## Related\n\n- [[dcv]]\n");
+        let t = folder
+            .create_with(&bug, Template::Skip, &mut draws(&["dddd"]))
+            .unwrap();
+        assert_eq!(text(t), "Open the page.\n\n## Related\n\n- [[dcv]]\n");
     }
 
     #[test]

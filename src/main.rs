@@ -6,7 +6,7 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use ticketmaster::config::{self, Config, Folders};
-use ticketmaster::folder::{Fix, Folder, NewTicket, Scope, Ticket};
+use ticketmaster::folder::{Fix, Folder, NewTicket, Scope, Template, Ticket};
 use ticketmaster::id;
 use ticketmaster::short::{Color, Shorts};
 
@@ -71,6 +71,10 @@ enum Command {
         /// Read the ticket's text from a file, or `-` for stdin
         #[arg(long)]
         body_file: Option<PathBuf>,
+        /// Leave out the kind's template (from .tk/templates/<kind>.md or
+        /// [templates]); the folder's footer still goes in
+        #[arg(long)]
+        no_template: bool,
         /// The ticket this one is part of
         #[arg(long)]
         parent: Option<String>,
@@ -256,6 +260,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             tag,
             body,
             body_file,
+            no_template,
             parent,
             json,
         } => {
@@ -271,7 +276,12 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     .with_context(|| format!("can't read {}", p.display()))?,
                 (None, None) => String::new(),
             };
-            let t = folder.create(
+            let template = if no_template {
+                Template::Skip
+            } else {
+                Template::Use
+            };
+            let t = folder.create_with(
                 &NewTicket {
                     title: &title,
                     kind: &kind,
@@ -281,6 +291,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     body: &body,
                     parent: parent.as_deref(),
                 },
+                template,
                 &mut id::draw,
             )?;
             let shorts = Shorts::of(&folder)?;

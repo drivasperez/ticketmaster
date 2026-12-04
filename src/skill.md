@@ -18,6 +18,7 @@ tk show DCV-kqzv                # print a ticket and its children (any case; `kq
 tk new "Title" --kind bug --body-file - <<'MD'
 What is wrong, why it matters, and how we'll know it's fixed.
 MD
+tk new "Title" --kind bug --no-template   # skip the kind's template, keep the footer
 tk set DCV-kqzv status=doing    # any front-matter field; status, kind and priority are checked
 tk set DCV-lmxt parent=DCV-kqzv # make it part of another ticket; `parent=` takes it away
 tk note DCV-kqzv --as claude-2 "Reproduced it; the lock fixes it."
@@ -30,6 +31,12 @@ A folder may list `priorities` in its config, most important first. There,
 `tk new --priority P` and `tk set DCV-kqzv priority=P` take one of them, new
 tickets get `new_priority` when none is given, and lists sort by status, then
 priority, then age. A folder without priorities refuses them.
+
+A new ticket starts from its kind's template, `.tk/templates/<kind>.md` or
+a `[templates]` entry in `.tk.toml`, with your body where the template says
+`{body}` (or first, if it doesn't say). A kind with no template gets the
+folder's footer. Fill in the template's headings rather than repeating them
+in the body.
 
 `tk new` prints the new ticket's name and path. Name tickets by that name
 in prose, commits and views, such as `DCV-kqzv`. Names never change, so

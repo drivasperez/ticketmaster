@@ -1,6 +1,7 @@
 //! A ticket folder's rules, kept beside its tickets in `.tk.toml`, and how
 //! tk finds the folder in the first place.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -35,6 +36,11 @@ pub struct Config {
     /// The priority a new ticket gets when none is given; none if unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_priority: Option<String>,
+    /// A new ticket's text by kind, used instead of the footer. `{body}`
+    /// marks where the given body goes. A file `.tk/templates/<kind>.md`
+    /// beside this config wins over an entry here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub templates: BTreeMap<String, String>,
 }
 
 fn default_closed() -> Vec<String> {
@@ -56,6 +62,7 @@ impl Config {
             footer: None,
             priorities: vec![],
             new_priority: None,
+            templates: BTreeMap::new(),
         }
     }
 
@@ -88,6 +95,9 @@ impl Config {
             && !self.priorities.contains(p)
         {
             bail!("new_priority {p:?} isn't one of the priorities");
+        }
+        if let Some(k) = self.templates.keys().find(|k| !self.kinds.contains(k)) {
+            bail!("there is a template for {k:?}, which isn't one of the kinds");
         }
         Ok(())
     }
@@ -296,6 +306,27 @@ mod tests {
         .unwrap();
         let err = format!("{:#}", Config::read(dir.path()).unwrap_err());
         assert!(err.contains("new_priority \"p9\""), "{err}");
+    }
+
+    #[test]
+    fn templates_are_read_by_kind_and_must_name_a_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = "prefix = \"DCV\"\nstatuses = [\"todo\", \"done\"]\nnew_status = \"todo\"\nkinds = [\"bug\"]\n";
+        std::fs::write(
+            dir.path().join(FILE),
+            format!("{base}[templates]\nbug = \"## Steps\\n\\n{{body}}\"\n"),
+        )
+        .unwrap();
+        let config = Config::read(dir.path()).unwrap();
+        assert_eq!(config.templates["bug"], "## Steps\n\n{body}");
+
+        std::fs::write(
+            dir.path().join(FILE),
+            format!("{base}[templates]\ndesign = \"x\"\n"),
+        )
+        .unwrap();
+        let err = format!("{:#}", Config::read(dir.path()).unwrap_err());
+        assert!(err.contains("template for \"design\""), "{err}");
     }
 
     #[test]

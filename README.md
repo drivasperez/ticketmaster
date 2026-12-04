@@ -34,3 +34,14 @@ new_priority = "p2"
 Then `tk new --priority`, `tk set ID priority=P` and `tk list --priority P`
 work, lists sort by status, then priority, then age, and `p` in `tk ui`
 picks a ticket's priority.
+
+A new ticket starts from its kind's template, if the folder has one: a file
+`.tk/templates/<kind>.md` beside `.tk.toml`, or an entry in its `[templates]`
+table (the file wins). `{body}` in the template marks where `--body` goes;
+without it the body comes first. Kinds with no template get the `footer`, as
+does `tk new --no-template`.
+
+```toml
+[templates]
+bug = "## Steps\n\n{body}\n\n## Expected\n\n## Actual\n"
+```
