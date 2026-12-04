@@ -6,7 +6,11 @@
 //! `key: value` scalars, and lists written either as indented `- item` lines
 //! under `key:` or inline as `key: [a, b]`. Edits replace or insert whole
 //! lines, so everything else (comments, other keys, the body) stays byte for
-//! byte as it was, and Obsidian sees no churn.
+//! byte as it was, and Obsidian sees no churn. A note written with CRLF
+//! line endings keeps them: the lines tk adds use the note's own ending.
+
+use std::borrow::Cow;
+use std::ops::Range;
 
 /// A note split into its front matter and the rest.
 struct Parts<'a> {
@@ -16,9 +20,18 @@ struct Parts<'a> {
     start: usize,
 }
 
+/// The length of the opening `---` line, with its line ending, if the text
+/// starts with one.
+fn opening_fence(text: &str) -> Option<usize> {
+    ["---\n", "---\r\n"]
+        .into_iter()
+        .find(|f| text.starts_with(f))
+        .map(str::len)
+}
+
 fn parts(text: &str) -> Option<Parts<'_>> {
-    let rest = text.strip_prefix("---\n")?;
-    let start = 4;
+    let start = opening_fence(text)?;
+    let rest = &text[start..];
     // The closing fence is a line of exactly `---`. An empty front matter
     // closes straight away.
     let end = if rest.starts_with("---") {
@@ -35,6 +48,36 @@ fn parts(text: &str) -> Option<Parts<'_>> {
 /// Whether the note has front matter at all.
 pub fn has_front(text: &str) -> bool {
     parts(text).is_some()
+}
+
+/// The text after the front matter's closing fence, or all of it when there
+/// is no front matter.
+pub fn body(text: &str) -> &str {
+    let Some(p) = parts(text) else { return text };
+    let fence = &text[p.start + p.front.len()..];
+    fence.split_once('\n').map_or("", |(_, rest)| rest)
+}
+
+/// The line ending the note uses: CRLF if its first line ends so, else LF.
+fn eol(text: &str) -> &'static str {
+    match text.find('\n') {
+        Some(i) if text[..i].ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
+}
+
+/// `lines`, written with LF, with each line ending `eol` instead.
+fn with_eol<'a>(lines: &'a str, eol: &str) -> Cow<'a, str> {
+    if eol == "\n" {
+        Cow::Borrowed(lines)
+    } else {
+        Cow::Owned(lines.replace('\n', eol))
+    }
+}
+
+/// Whether the text ends in a blank line, with either line ending.
+fn ends_blank(text: &str) -> bool {
+    text.ends_with("\n\n") || text.ends_with("\n\r\n")
 }
 
 /// The lines of front matter belonging to `key`: its own line and any
@@ -71,7 +114,7 @@ pub fn field(text: &str, key: &str) -> Option<String> {
     let line = p.front[start..].lines().next()?;
     let value = line[key.len() + 1..].trim();
     let value = unquote(value);
-    (!value.is_empty()).then(|| value.to_owned())
+    (!value.is_empty()).then(|| value.into_owned())
 }
 
 /// A list field's items, in either block or inline form.
@@ -86,26 +129,102 @@ pub fn list(text: &str, key: &str) -> Vec<String> {
     if let Some(inline) = first.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         return inline
             .split(',')
-            .map(|s| unquote(s.trim()).to_owned())
+            .map(|s| unquote(s.trim()).into_owned())
             .filter(|s| !s.is_empty())
             .collect();
     }
     if !first.is_empty() {
-        return vec![unquote(first).to_owned()];
+        return vec![unquote(first).into_owned()];
     }
     lines
         .filter_map(|l| l.trim().strip_prefix("- "))
-        .map(|s| unquote(s.trim()).to_owned())
+        .map(|s| unquote(s.trim()).into_owned())
         .collect()
 }
 
-fn unquote(value: &str) -> &str {
-    for q in ['"', '\''] {
-        if let Some(inner) = value.strip_prefix(q).and_then(|v| v.strip_suffix(q)) {
-            return inner;
+/// A YAML scalar's string: a double-quoted one with its escapes undone, a
+/// single-quoted one with `''` read as `'`, and a plain one as it is.
+fn unquote(value: &str) -> Cow<'_, str> {
+    let quoted = |q: char| {
+        (value.len() >= 2)
+            .then(|| value.strip_prefix(q).and_then(|v| v.strip_suffix(q)))
+            .flatten()
+    };
+    if let Some(inner) = quoted('"') {
+        return if inner.contains('\\') {
+            Cow::Owned(unescape(inner))
+        } else {
+            Cow::Borrowed(inner)
+        };
+    }
+    if let Some(inner) = quoted('\'') {
+        return if inner.contains("''") {
+            Cow::Owned(inner.replace("''", "'"))
+        } else {
+            Cow::Borrowed(inner)
+        };
+    }
+    Cow::Borrowed(value)
+}
+
+/// The escapes of a double-quoted YAML scalar undone. An escape tk doesn't
+/// know is kept as written.
+fn unescape(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some(e) = chars.next() else {
+            out.push('\\');
+            break;
+        };
+        let hex = |chars: &mut std::str::Chars, n: usize| {
+            let digits: String = chars.clone().take(n).collect();
+            let c = (digits.len() == n)
+                .then(|| u32::from_str_radix(&digits, 16).ok())
+                .flatten()
+                .and_then(char::from_u32)?;
+            chars.nth(n - 1);
+            Some(c)
+        };
+        let known = match e {
+            '\\' => Some('\\'),
+            '"' => Some('"'),
+            '/' => Some('/'),
+            ' ' => Some(' '),
+            't' => Some('\t'),
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            '0' => Some('\0'),
+            'x' => hex(&mut chars, 2),
+            'u' => hex(&mut chars, 4),
+            'U' => hex(&mut chars, 8),
+            _ => None,
+        };
+        match known {
+            Some(c) => out.push(c),
+            None => {
+                out.push('\\');
+                out.push(e);
+            }
         }
     }
-    value
+    out
+}
+
+/// Why a value can't go in front matter, if it can't: tk writes each value
+/// on one line, so a line break would start a new key.
+pub fn check_value(value: &str) -> Result<(), String> {
+    if value.contains(['\n', '\r']) {
+        Err(format!(
+            "{value:?} has a line break; front-matter values are one line"
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 /// A scalar written so YAML reads it back as the same string.
@@ -118,11 +237,19 @@ pub fn quote(value: &str) -> String {
         && !value.ends_with(' ')
         && !value.contains(": ")
         && !value.contains(" #")
-        && !value.contains('\n');
+        && !value.contains(['\n', '\r', '\t']);
     if plain {
         value.to_owned()
     } else {
-        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+        // Callers refuse line breaks (see `check_value`), but escaping them
+        // too means a stray one can never start a new key.
+        let escaped = value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+            .replace('\t', "\\t");
+        format!("\"{escaped}\"")
     }
 }
 
@@ -155,8 +282,10 @@ pub fn remove_field(text: &str, key: &str) -> String {
 }
 
 fn replace_key(text: &str, key: &str, lines: &str) -> String {
+    let nl = eol(text);
+    let lines = with_eol(lines, nl);
     let Some(p) = parts(text) else {
-        return format!("---\n{lines}---\n{text}");
+        return format!("---{nl}{lines}---{nl}{text}");
     };
     let at = |i: usize| p.start + i;
     match key_span(p.front, key) {
@@ -172,9 +301,21 @@ fn replace_key(text: &str, key: &str, lines: &str) -> String {
 /// off, so each is the name of the note it points at. Links inside fenced
 /// code blocks and `code spans` are examples, not links, and are left out.
 pub fn links(text: &str) -> Vec<&str> {
+    prose(text)
+        .into_iter()
+        .flat_map(|r| links_in(&text[r]))
+        .collect()
+}
+
+/// The byte ranges of the text outside fenced code blocks and `code spans`,
+/// where a `[[link]]` is a link rather than an example of one.
+fn prose(text: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut fence: Option<&str> = None;
-    for line in text.lines() {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let here = offset;
+        offset += line.len();
         let trimmed = line.trim_start();
         if let Some(f) = fence {
             if trimmed.starts_with(f) {
@@ -187,10 +328,12 @@ pub fn links(text: &str) -> Vec<&str> {
             continue;
         }
         // Outside code spans: the even-numbered pieces between backticks.
+        let mut at = here;
         for (i, piece) in line.split('`').enumerate() {
             if i % 2 == 0 {
-                out.extend(links_in(piece));
+                out.push(at..at + piece.len());
             }
+            at += piece.len() + 1;
         }
     }
     out
@@ -213,8 +356,22 @@ fn links_in(text: &str) -> Vec<&str> {
 }
 
 /// The text with every link to `from` pointing at `to` instead, keeping any
-/// alias or heading.
+/// alias or heading. As in Obsidian, `from` matches in any case. Links in
+/// code, which `links` leaves out, stay as they are.
 pub fn rewrite_links(text: &str, from: &str, to: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for r in prose(text) {
+        out.push_str(&text[last..r.start]);
+        out.push_str(&rewrite_links_in(&text[r.clone()], from, to));
+        last = r.end;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+fn rewrite_links_in(text: &str, from: &str, to: &str) -> String {
+    let from = from.to_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(open) = rest.find("[[") {
@@ -223,7 +380,7 @@ pub fn rewrite_links(text: &str, from: &str, to: &str) -> String {
         let Some(close) = rest.find("]]") else { break };
         let inner = &rest[..close];
         let split = inner.find(['|', '#']).unwrap_or(inner.len());
-        if inner[..split].trim() == from {
+        if inner[..split].trim().to_lowercase() == from {
             out.push_str(to);
             out.push_str(&inner[split..]);
         } else {
@@ -260,7 +417,7 @@ pub fn note_entry(stamp: &str, author: &str, text: &str) -> String {
 fn body_lines(text: &str) -> Vec<(usize, &str)> {
     let mut offset = 0;
     let mut lines = text.split_inclusive('\n').peekable();
-    if text.starts_with("---\n") {
+    if opening_fence(text).is_some() {
         // Skip the opening fence, the front matter and the closing fence.
         offset += lines.next().map_or(0, str::len);
         for line in lines.by_ref() {
@@ -294,7 +451,7 @@ fn body_lines(text: &str) -> Vec<(usize, &str)> {
 /// How deep a heading line is (`## X` is 2), or None for other lines.
 fn heading_level(line: &str) -> Option<usize> {
     let hashes = line.chars().take_while(|&c| c == '#').count();
-    (hashes > 0 && line[hashes..].starts_with([' ', '\n'])).then_some(hashes)
+    (hashes > 0 && line[hashes..].starts_with([' ', '\n', '\r'])).then_some(hashes)
 }
 
 /// The last item under `## Notes`, without its `- `, such as
@@ -316,6 +473,8 @@ pub fn last_note(text: &str) -> Option<String> {
 /// `## Related`), or at the end if there's no footer. Nothing else in the
 /// text changes.
 pub fn add_note(text: &str, entry: &str, footer: &str) -> String {
+    let nl = eol(text);
+    let entry = with_eol(entry, nl);
     let lines = body_lines(text);
     let notes = lines.iter().position(|(_, l)| l.trim_end() == NOTES);
     if let Some(i) = notes {
@@ -332,14 +491,14 @@ pub fn add_note(text: &str, entry: &str, footer: &str) -> String {
         }
         let (before, after) = text.split_at(at);
         let gap = if at == lines[i].0 + lines[i].1.len() {
-            "\n"
+            nl
         } else {
             ""
         };
-        let newline = if before.ends_with('\n') { "" } else { "\n" };
+        let newline = if before.ends_with('\n') { "" } else { nl };
         return format!("{before}{newline}{gap}{entry}{after}");
     }
-    let section = format!("{NOTES}\n\n{entry}");
+    let section = format!("{NOTES}{nl}{nl}{entry}");
     let footer = footer.trim();
     let at = lines
         .iter()
@@ -348,20 +507,20 @@ pub fn add_note(text: &str, entry: &str, footer: &str) -> String {
     match at {
         Some(at) => {
             let (before, after) = text.split_at(at);
-            let gap = if before.ends_with("\n\n") || before.trim().is_empty() {
+            let gap = if ends_blank(before) || before.trim().is_empty() {
                 ""
             } else {
-                "\n"
+                nl
             };
-            format!("{before}{gap}{section}\n{after}")
+            format!("{before}{gap}{section}{nl}{after}")
         }
         None => {
-            let gap = if text.is_empty() || text.ends_with("\n\n") {
+            let gap = if text.is_empty() || ends_blank(text) {
                 ""
             } else if text.ends_with('\n') {
-                "\n"
+                nl
             } else {
-                "\n\n"
+                &format!("{nl}{nl}")
             };
             format!("{text}{gap}{section}")
         }
@@ -557,5 +716,109 @@ mod tests {
         assert_eq!(last_note(&two).as_deref(), Some("2026-12-04 15:25 b: Two."));
         // The list under Related isn't a note, and nor is a code example.
         assert_eq!(last_note(TICKET), None);
+    }
+
+    #[test]
+    fn quoted_values_read_back_as_written() {
+        // Regression: escapes were written but never undone.
+        let title = "say \"hi\": now";
+        let text = set_field(NOTE, "title", title);
+        assert!(text.contains("title: \"say \\\"hi\\\": now\"\n"));
+        assert_eq!(field(&text, "title").as_deref(), Some(title));
+        let path = r"C:\dir: x";
+        assert_eq!(
+            field(&set_field(NOTE, "path", path), "path").as_deref(),
+            Some(path)
+        );
+        // Hand-written YAML: escapes in double quotes, '' in single quotes.
+        assert_eq!(
+            field("---\na: \"tab\\there \\u00e9 \\q\"\n---\n", "a").as_deref(),
+            Some("tab\there é \\q")
+        );
+        assert_eq!(
+            field("---\na: 'it''s'\n---\n", "a").as_deref(),
+            Some("it's")
+        );
+        assert_eq!(field("---\na: \"\n---\n", "a").as_deref(), Some("\""));
+    }
+
+    #[test]
+    fn rewriting_a_list_does_not_add_escapes() {
+        // Regression: each rewrite added a layer of backslashes.
+        let items = vec!["a \"b\": c".to_owned(), "- d".to_owned()];
+        let once = set_list(NOTE, "tags", &items);
+        let twice = set_list(&once, "tags", &list(&once, "tags"));
+        assert_eq!(once, twice);
+        assert_eq!(list(&twice, "tags"), items);
+    }
+
+    #[test]
+    fn a_line_break_never_starts_a_new_key() {
+        assert!(check_value("one\ntwo").is_err());
+        assert!(check_value("one\r").is_err());
+        assert!(check_value("one two").is_ok());
+        // Even if a caller doesn't check, the break is escaped.
+        let text = set_field(NOTE, "title", "one\ntwo: x");
+        assert_eq!(field(&text, "two"), None);
+        assert_eq!(field(&text, "title").as_deref(), Some("one\ntwo: x"));
+    }
+
+    #[test]
+    fn rewriting_links_leaves_code_alone_and_ignores_case() {
+        // Regression: links in code were rewritten, and case had to match.
+        let text = "[[a-1 x]] and `[[A-1 X]]`\n```\n[[A-1 X]]\n```\n[[A-1 X|alias]] [[b]]\n";
+        assert_eq!(
+            rewrite_links(text, "A-1 X", "A-2 X"),
+            "[[A-2 X]] and `[[A-1 X]]`\n```\n[[A-1 X]]\n```\n[[A-2 X|alias]] [[b]]\n"
+        );
+    }
+
+    const CRLF: &str = "---\r\nid: X-1\r\nstatus: todo\r\ntags:\r\n  - a\r\n---\r\nBody.\r\n\r\n## Related\r\n\r\n- [[x]]\r\n";
+
+    #[test]
+    fn crlf_notes_have_front_matter_and_keep_their_endings() {
+        // Regression: `---\r\n` wasn't seen as front matter at all.
+        assert!(has_front(CRLF));
+        assert_eq!(field(CRLF, "id").as_deref(), Some("X-1"));
+        assert_eq!(list(CRLF, "tags"), ["a"]);
+        assert_eq!(body(CRLF), "Body.\r\n\r\n## Related\r\n\r\n- [[x]]\r\n");
+        assert_eq!(
+            set_field(CRLF, "status", "doing"),
+            CRLF.replace("status: todo", "status: doing")
+        );
+        assert_eq!(
+            set_field(CRLF, "kind", "bug"),
+            CRLF.replace("  - a\r\n---", "  - a\r\nkind: bug\r\n---")
+        );
+        assert_eq!(
+            set_list(CRLF, "tags", &["b".into()]),
+            CRLF.replace("  - a\r\n", "  - b\r\n")
+        );
+        assert_eq!(
+            remove_field(CRLF, "status"),
+            CRLF.replace("status: todo\r\n", "")
+        );
+        assert_eq!(
+            set_field("Text\r\n", "id", "X-1"),
+            "---\r\nid: X-1\r\n---\r\nText\r\n"
+        );
+        let one = add_note(CRLF, "- one\n", "## Related");
+        assert_eq!(
+            one,
+            CRLF.replace("## Related", "## Notes\r\n\r\n- one\r\n\r\n## Related")
+        );
+        let two = add_note(&one, "- two\n", "## Related");
+        assert!(two.contains("- one\r\n- two\r\n\r\n## Related"));
+        assert_eq!(last_note(&two).as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn the_body_is_what_follows_the_front_matter() {
+        assert_eq!(
+            body(NOTE),
+            "Agents thank each other.\n\n## Related\n\n- [[dcv]]\n"
+        );
+        assert_eq!(body("---\n---\nText\n"), "Text\n");
+        assert_eq!(body("No front\n"), "No front\n");
     }
 }

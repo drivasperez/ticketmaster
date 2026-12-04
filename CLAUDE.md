@@ -25,7 +25,8 @@ provisional; when one complicates a change, ask whether it's still wanted.
   `.tk.lock`, which stays), and rewrites a note only through
   `replace_note`, which renames a temporary file over it.
 - Every command is non-interactive and takes `--json` where it prints data.
-  Exit codes: 0 fine, 1 problems found, 2 usage or other error.
+  Exit codes: 0 fine, 1 problems found, 2 usage or other error, 3 a claim
+  refused because someone holds the ticket or it waits on an open blocker.
 
 ## Layout
 

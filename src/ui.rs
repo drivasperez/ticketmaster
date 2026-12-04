@@ -1420,16 +1420,10 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect) {
 
 /// A note's body as styled lines: headings bold, code dim, links coloured.
 fn body_lines(text: &str) -> Vec<Line<'static>> {
-    let body = match text
-        .strip_prefix("---\n")
-        .and_then(|r| r.find("\n---").map(|e| &r[e + 4..]))
-    {
-        Some(rest) => rest.split_once('\n').map_or("", |(_, b)| b),
-        None => text,
-    };
+    let body = crate::note::body(text);
     let mut out = Vec::new();
     let mut code = false;
-    for line in body.trim_start_matches('\n').lines() {
+    for line in body.trim_start_matches(['\r', '\n']).lines() {
         if line.starts_with("```") {
             code = !code;
             out.push(Line::from(line.to_owned()).dark_gray());

@@ -22,7 +22,6 @@ pub struct Ticket {
     pub status: Option<String>,
     pub kind: Option<String>,
     /// Its priority, in a folder that has priorities.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<String>,
     /// When it was created, as written in front matter.
     pub created: Option<String>,
@@ -31,13 +30,10 @@ pub struct Ticket {
     pub parent: Option<String>,
     /// The names of the tickets that must close before this one can start,
     /// from front matter's `blocked_by` links.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub blocked_by: Vec<String>,
     /// Who has claimed it, or did the work once it's closed.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
     /// When it was claimed, as `tk claim` wrote it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub claimed: Option<String>,
     pub path: PathBuf,
 }
@@ -61,6 +57,23 @@ pub enum Blockers {
     Refuse,
     Ignore,
 }
+
+/// Why `claim` turned a ticket down when another one should be picked
+/// instead: someone else holds it, or it waits on an open blocker. `tk`
+/// exits with `REFUSED_EXIT` for it, so an agent can tell it from a mistake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The exit code for a claim `Refused`.
+pub const REFUSED_EXIT: u8 = 3;
 
 /// What `release` did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -209,6 +222,11 @@ pub enum Problem {
     BlockerCycle {
         ids: Vec<String>,
     },
+    /// A note iCloud has evicted to save space, so tk can't read it: only
+    /// its placeholder, `.Name.md.icloud`, is in the folder.
+    NotDownloaded {
+        path: PathBuf,
+    },
     /// A claim with no claim or note for longer than `stale_claim`.
     StaleClaim {
         path: PathBuf,
@@ -269,6 +287,12 @@ impl std::fmt::Display for Problem {
                     round.join(" ← ")
                 )
             }
+            Problem::NotDownloaded { path } => write!(
+                f,
+                "{}.md isn't downloaded from iCloud, so tk can't read it; run `brctl download {:?}`",
+                evicted_name(path).unwrap_or_default(),
+                path.display().to_string()
+            ),
             Problem::StaleClaim {
                 path,
                 assignee,
@@ -329,6 +353,33 @@ impl Folder {
         }
         out.sort();
         Ok(out)
+    }
+
+    /// The placeholders of notes iCloud has evicted (`.Name.md.icloud`),
+    /// which tk can't read until they're downloaded.
+    fn evicted(&self) -> anyhow::Result<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        let entries = fs::read_dir(&self.dir)
+            .with_context(|| format!("can't read {}", self.dir.display()))?;
+        for entry in entries {
+            let path = entry?.path();
+            if evicted_name(&path).is_some() && path.is_file() {
+                out.push(path);
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// The first word of each evicted note's name, lowercased: the ticket
+    /// name it most likely has.
+    fn evicted_ids(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .evicted()?
+            .iter()
+            .filter_map(|p| evicted_name(p))
+            .filter_map(|n| n.split(' ').next().map(str::to_ascii_lowercase))
+            .collect())
     }
 
     /// Every ticket, every note that has no id, and every note that can't be
@@ -416,11 +467,28 @@ impl Folder {
             .filter(|&i| !self.config.is_closed(prefixed[i].status.as_deref()))
             .collect();
         match prefixed.len() {
-            0 => bail!(
-                "no ticket {} in {}",
-                self.config.bare(reference),
-                self.dir.display()
-            ),
+            0 => {
+                let evicted = self.evicted()?.into_iter().find(|p| {
+                    evicted_name(p)
+                        .and_then(|n| n.split(' ').next().map(str::to_owned))
+                        .is_some_and(|w| {
+                            id::suffix(&self.config.prefix, &w).to_ascii_lowercase() == want
+                        })
+                });
+                match evicted {
+                    Some(p) => bail!(
+                        "{} may be {}.md, which isn't downloaded from iCloud; run `brctl download {:?}` and try again",
+                        self.config.bare(reference),
+                        evicted_name(&p).unwrap_or_default(),
+                        p.display().to_string()
+                    ),
+                    None => bail!(
+                        "no ticket {} in {}",
+                        self.config.bare(reference),
+                        self.dir.display()
+                    ),
+                }
+            }
             1 => Ok(prefixed.remove(0)),
             _ if open.len() == 1 => Ok(prefixed.remove(open[0])),
             n => {
@@ -476,6 +544,7 @@ impl Folder {
         let parent = new.parent.map(|p| self.find(p)).transpose()?;
         let mut tags = self.config.tags.clone();
         for tag in new.tags {
+            note::check_value(tag).map_err(anyhow::Error::msg)?;
             if !tags.contains(tag) {
                 tags.push(tag.clone());
             }
@@ -542,6 +611,8 @@ impl Folder {
                 taken.push(word.to_ascii_lowercase());
             }
         }
+        // So does a note iCloud has evicted, which tk can't read.
+        taken.extend(self.evicted_ids()?);
         Ok(taken)
     }
 
@@ -562,6 +633,7 @@ impl Folder {
         let mut text = fs::read_to_string(&ticket.path)?;
         let mut changes = Vec::new();
         for (key, value) in fields {
+            note::check_value(value).map_err(anyhow::Error::msg)?;
             changes.push(FieldChange {
                 field: key.clone(),
                 from: match key.as_str() {
@@ -732,6 +804,16 @@ impl Folder {
                 error: u.error,
             });
         }
+        let evicted = self.evicted()?;
+        for path in &evicted {
+            problems.push(Problem::NotDownloaded { path: path.clone() });
+        }
+        // An evicted note is probably a ticket; links to it aren't broken.
+        let evicted_ids = self.evicted_ids()?;
+        let known = |name: &str| {
+            tickets.iter().any(|o| o.id.eq_ignore_ascii_case(name))
+                || evicted_ids.contains(&name.to_ascii_lowercase())
+        };
         for t in &tickets {
             match &t.status {
                 None => problems.push(Problem::NoStatus {
@@ -764,17 +846,17 @@ impl Folder {
                 });
             }
         }
+        // Obsidian matches link targets in any case.
         let stems: Vec<String> = self
             .notes()?
             .iter()
             .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
+            .chain(evicted.iter().filter_map(|p| evicted_name(p)))
+            .map(|s| s.to_lowercase())
             .collect();
         for t in &tickets {
             // A parent that names no ticket is reported once, as that.
-            let missing_parent = t
-                .parent
-                .as_ref()
-                .filter(|p| !tickets.iter().any(|o| o.id.eq_ignore_ascii_case(p)));
+            let missing_parent = t.parent.as_ref().filter(|p| !known(p));
             if let Some(parent) = missing_parent {
                 problems.push(Problem::MissingParent {
                     path: t.path.clone(),
@@ -782,11 +864,8 @@ impl Folder {
                 });
             }
             // So is a blocker that names no ticket.
-            let missing_blockers: Vec<&String> = t
-                .blocked_by
-                .iter()
-                .filter(|b| !tickets.iter().any(|o| o.id.eq_ignore_ascii_case(b)))
-                .collect();
+            let missing_blockers: Vec<&String> =
+                t.blocked_by.iter().filter(|b| !known(b)).collect();
             for blocker in &missing_blockers {
                 problems.push(Problem::MissingBlocker {
                     path: t.path.clone(),
@@ -802,7 +881,7 @@ impl Folder {
                     continue;
                 }
                 if first.is_some_and(|w| id::is_name(&self.config.prefix, w))
-                    && !stems.iter().any(|s| s == target)
+                    && !stems.iter().any(|s| *s == target.to_lowercase())
                 {
                     problems.push(Problem::BrokenLink {
                         path: t.path.clone(),
@@ -852,6 +931,7 @@ impl Folder {
                 taken.push(word.to_ascii_lowercase());
             }
         }
+        taken.extend(self.evicted_ids()?);
 
         // Duplicates: the oldest keeps the id, by created, then by when the
         // file was last changed, then by name, so every machine agrees.
@@ -870,7 +950,8 @@ impl Folder {
             for t in &group[1..] {
                 let name = self.fresh_id(&taken, draw);
                 taken.push(name.to_ascii_lowercase());
-                renamed.push(self.rename(&t.path, &t.id, &name)?);
+                let text = fs::read_to_string(&t.path)?;
+                renamed.push(self.rename(&t.path, &t.id, &name, &text)?);
             }
         }
 
@@ -894,8 +975,7 @@ impl Folder {
                 text = note::set_field(&text, "created", &now());
             }
             text = self.with_config_tags(&text);
-            replace_note(&stray.path, &text)?;
-            renamed.push(self.rename(&stray.path, &name, &name)?);
+            renamed.push(self.rename(&stray.path, &name, &name, &text)?);
         }
         Ok(renamed)
     }
@@ -947,12 +1027,12 @@ impl Folder {
         }
     }
 
-    /// Gives the note at `path` the id `name`: sets it in front matter,
-    /// renames the file so it starts with the name, and rewrites links to
-    /// it from the folder's other notes.
-    fn rename(&self, path: &Path, old: &str, name: &str) -> anyhow::Result<Renamed> {
-        let text = fs::read_to_string(path)?;
-        replace_note(path, &note::set_field(&text, "id", name))?;
+    /// Gives the note at `path`, whose new text is `text`, the id `name`:
+    /// sets it in front matter, renames the file so it starts with the name,
+    /// and rewrites links to it from the folder's other notes. If the new
+    /// file name is taken, it fails before writing anything, so the id and
+    /// the file name never disagree.
+    fn rename(&self, path: &Path, old: &str, name: &str, text: &str) -> anyhow::Result<Renamed> {
         let old_stem = stem(path);
         let title = strip_name(&old_stem, &self.config.prefix);
         let title = if title.is_empty() || title == old {
@@ -962,10 +1042,11 @@ impl Folder {
         };
         let new_stem = format!("{name}{title}");
         let to = path.with_file_name(format!("{new_stem}.md"));
+        if to != path && to.exists() {
+            bail!("{} already exists", to.display());
+        }
+        replace_note(path, &note::set_field(text, "id", name))?;
         if to != path {
-            if to.exists() {
-                bail!("{} already exists", to.display());
-            }
             fs::rename(path, &to)?;
             for other in self.notes()? {
                 // A note that can't be read (gone, not UTF-8) has no links
@@ -1156,6 +1237,7 @@ impl Folder {
         if name.is_empty() {
             bail!("say who is claiming it with --as NAME or TK_AS");
         }
+        note::check_value(name).map_err(anyhow::Error::msg)?;
         let _lock = Lock::take(&self.dir)?;
         let ticket = self.find(reference)?;
         if self.config.is_closed(ticket.status.as_deref()) {
@@ -1167,15 +1249,18 @@ impl Folder {
         }
         let from = match &ticket.assignee {
             Some(holder) if holder != name => match steal {
-                Steal::No => bail!(
-                    "{} is claimed by {holder}{}; pick another with `tk ready`, or take it with `tk claim --steal` if it was abandoned",
-                    self.config.bare(&ticket.id),
-                    ticket
-                        .claimed
-                        .as_deref()
-                        .map(|c| format!(" since {c}"))
-                        .unwrap_or_default()
-                ),
+                Steal::No => {
+                    return Err(Refused(format!(
+                        "{} is claimed by {holder}{}; pick another with `tk ready`, or take it with `tk claim --steal` if it was abandoned",
+                        self.config.bare(&ticket.id),
+                        ticket
+                            .claimed
+                            .as_deref()
+                            .map(|c| format!(" since {c}"))
+                            .unwrap_or_default()
+                    ))
+                    .into());
+                }
                 Steal::Yes => Some(holder.clone()),
             },
             _ => None,
@@ -1184,11 +1269,12 @@ impl Folder {
             let tickets = self.scan()?.tickets;
             let open = self.open_blockers(&ticket, &tickets);
             if !open.is_empty() {
-                bail!(
+                return Err(Refused(format!(
                     "{} waits on {}, still open; pick another with `tk ready`, or claim it anyway with --force",
                     self.config.bare(&ticket.id),
                     self.config.bare_list(&open)
-                );
+                ))
+                .into());
             }
         }
         let mut text = fs::read_to_string(&ticket.path)?;
@@ -1400,6 +1486,14 @@ fn parent_name(value: &str) -> Option<String> {
 /// parent's note.
 fn parent_link(parent: &Ticket) -> String {
     format!("[[{}]]", stem(&parent.path))
+}
+
+/// The name of the note an iCloud placeholder stands for: `DCV-kqzv Title`
+/// for `.DCV-kqzv Title.md.icloud`.
+fn evicted_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let name = name.strip_prefix('.')?.strip_suffix(".md.icloud")?;
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn stem(path: &Path) -> String {
@@ -3088,5 +3182,177 @@ mod tests {
             text.contains("## Notes\n\n- 2026-12-04 12:00 c: Took this over from a.\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn set_round_trips_quotes_and_refuses_line_breaks() {
+        let (_d, folder) = folder();
+        folder
+            .create(&new("Quoted", "bug"), &mut draws(&["kkkk"]))
+            .unwrap();
+        let title = r#"say "hi": now \o/"#;
+        folder
+            .set("kkkk", &[("title".into(), title.into())])
+            .unwrap();
+        assert_eq!(folder.find("kkkk").unwrap().title, title);
+        // Regression: a line break was written raw and read as a new key.
+        let before = fs::read_to_string(folder.find("kkkk").unwrap().path).unwrap();
+        let err = folder
+            .set("kkkk", &[("title".into(), "one\nstatus: done".into())])
+            .unwrap_err();
+        assert!(err.to_string().contains("line break"), "{err}");
+        let after = fs::read_to_string(folder.find("kkkk").unwrap().path).unwrap();
+        assert_eq!(before, after);
+        let tags = ["a\nb".to_owned()];
+        let mut bad = new("Tagged", "bug");
+        bad.tags = &tags;
+        assert!(folder.create(&bad, &mut draws(&["llll"])).is_err());
+    }
+
+    #[test]
+    fn a_rename_onto_a_taken_name_changes_nothing() {
+        // Regression: the new id was written before the file name was
+        // checked, so a failure left them disagreeing.
+        let (_d, folder) = folder();
+        let d = &folder.dir;
+        let text = "---\nid: DCV-42\nstatus: todo\n---\nBody.\n";
+        let path = d.join("DCV-42 Same.md");
+        fs::write(&path, text).unwrap();
+        fs::write(d.join("DCV-kqzv Same.md"), "Already here.\n").unwrap();
+        let err = folder
+            .rename(&path, "DCV-42", "DCV-kqzv", text)
+            .unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(
+            fs::read_to_string(d.join("DCV-kqzv Same.md")).unwrap(),
+            "Already here.\n"
+        );
+    }
+
+    #[test]
+    fn crlf_tickets_are_tickets_and_keep_their_endings() {
+        // Regression: a CRLF note wasn't seen as having front matter, and
+        // doctor --fix prepended a second block.
+        let (_d, folder) = folder();
+        let path = folder.dir.join("DCV-kkkk Windows.md");
+        let text = "---\r\nid: DCV-kkkk\r\nstatus: todo\r\nkind: bug\r\ntags:\r\n  - dcv/ticket\r\n---\r\nBody.\r\n\r\n## Related\r\n\r\n- [[dcv]]\r\n";
+        fs::write(&path, text).unwrap();
+        assert!(folder.problems().unwrap().is_empty());
+        assert!(folder.fix(&mut draws(&[])).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        folder
+            .claim("kkkk", "agent", Steal::No, Blockers::Refuse, "T")
+            .unwrap();
+        folder.note("kkkk", "agent", "Started.", "T").unwrap();
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(!after.replace("\r\n", "").contains('\n'), "{after:?}");
+        assert!(after.contains("assignee: agent\r\n"));
+        assert!(after.contains("## Notes\r\n\r\n- T agent: Started.\r\n\r\n## Related"));
+    }
+
+    #[test]
+    fn notes_icloud_has_evicted_still_hold_their_names() {
+        // Regression: `.Name.md.icloud` placeholders were skipped, so their
+        // ids could be handed out again and links to them looked broken.
+        let (_d, folder) = folder();
+        let d = &folder.dir;
+        fs::write(d.join(".DCV-kkkk Away.md.icloud"), b"bplist").unwrap();
+        fs::write(
+            d.join("DCV-llll Here.md"),
+            "---\nid: DCV-llll\nstatus: todo\nblocked_by:\n  - \"[[DCV-kkkk Away]]\"\n---\nSee [[DCV-kkkk Away]].\n",
+        )
+        .unwrap();
+        let t = folder
+            .create(&new("New", "bug"), &mut draws(&["kkkk", "mmmm"]))
+            .unwrap();
+        assert_eq!(t.id, "DCV-mmmm");
+        let err = folder.find("kkkk").unwrap_err().to_string();
+        assert!(err.contains("isn't downloaded from iCloud"), "{err}");
+        assert!(err.contains("brctl download"), "{err}");
+        let problems = folder.problems().unwrap();
+        assert_eq!(
+            problems,
+            [Problem::NotDownloaded {
+                path: d.join(".DCV-kkkk Away.md.icloud")
+            }]
+        );
+        assert!(
+            problems[0]
+                .to_string()
+                .starts_with("DCV-kkkk Away.md isn't downloaded")
+        );
+    }
+
+    #[test]
+    fn fix_does_not_give_a_stray_the_name_of_an_evicted_note() {
+        // Regression: doctor --fix counted only readable tickets as taken,
+        // so a stray named like an evicted note kept that name.
+        let (_d, folder) = folder();
+        let d = &folder.dir;
+        fs::write(d.join(".DCV-kkkk Away.md.icloud"), b"bplist").unwrap();
+        fs::write(d.join("DCV-kkkk Stray.md"), "Some notes.\n").unwrap();
+        let renamed = folder.fix(&mut draws(&["kkkk", "mmmm"])).unwrap();
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].id, "DCV-mmmm");
+        assert!(d.join("DCV-mmmm Stray.md").exists());
+    }
+
+    #[test]
+    fn links_match_note_names_in_any_case() {
+        let (_d, folder) = folder();
+        let d = &folder.dir;
+        fs::write(
+            d.join("DCV-kkkk Target.md"),
+            "---\nid: DCV-kkkk\nstatus: todo\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            d.join("DCV-llll Linker.md"),
+            "---\nid: DCV-llll\nstatus: todo\n---\n[[DCV-kkkk target]]\n",
+        )
+        .unwrap();
+        assert!(folder.problems().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_refused_claim_is_its_own_error() {
+        let (_d, folder) = folder();
+        folder
+            .create(&new("Held", "bug"), &mut draws(&["kkkk"]))
+            .unwrap();
+        folder
+            .create(&new("Waits", "bug"), &mut draws(&["llll"]))
+            .unwrap();
+        folder.block("llll", "kkkk").unwrap();
+        folder
+            .claim("kkkk", "a", Steal::No, Blockers::Refuse, "T")
+            .unwrap();
+        let held = folder
+            .claim("kkkk", "b", Steal::No, Blockers::Refuse, "T")
+            .unwrap_err();
+        assert!(held.downcast_ref::<Refused>().is_some(), "{held}");
+        let waits = folder
+            .claim("llll", "b", Steal::No, Blockers::Refuse, "T")
+            .unwrap_err();
+        assert!(waits.downcast_ref::<Refused>().is_some(), "{waits}");
+        // Other failures are ordinary errors.
+        let missing = folder
+            .claim("zzzz", "b", Steal::No, Blockers::Refuse, "T")
+            .unwrap_err();
+        assert!(missing.downcast_ref::<Refused>().is_none());
+    }
+
+    #[test]
+    fn ticket_json_always_has_its_optional_fields() {
+        let (_d, folder) = folder();
+        let t = folder
+            .create(&new("Bare", "bug"), &mut draws(&["kkkk"]))
+            .unwrap();
+        let v = serde_json::to_value(&t).unwrap();
+        for key in ["assignee", "priority", "claimed", "parent"] {
+            assert_eq!(v[key], serde_json::Value::Null, "{key}");
+        }
+        assert_eq!(v["blocked_by"], serde_json::json!([]));
     }
 }

@@ -89,10 +89,12 @@ children, since a parent with open children is an umbrella rather than work.
 `tk claim ID --as NAME` (or `TK_AS`) sets the status to `claimed_status`,
 `assignee: NAME` and `claimed: TIMESTAMP`, under the folder's lock, and fails
 if someone else holds the open ticket or it waits on an open blocker (which
-it names; `--force` claims it anyway). `tk release ID --as NAME` clears both,
-puts the status back to `new_status` if it's still `claimed_status`, and
-notes who released it from whom, such as `Released by dan (held by claude-2
-since 2026-12-04T15:20:00Z).` Anyone may release anyone's claim, so a claim
+it names; `--force` claims it anyway). A claim refused for either reason
+exits 3, so a script can tell it from a mistake, which exits 2.
+`tk release ID --as NAME` clears both, puts the status back to
+`new_status` if it's still `claimed_status`, and notes who released it
+from whom, such as `Released by dan (held by claude-2 since
+2026-12-04T15:20:00Z).` Anyone may release anyone's claim, so a claim
 left by an agent that died can be recovered; releasing a ticket nobody holds
 fails. Closing a ticket keeps its assignee as a record.
 `tk claims` lists the claims with their last note, `tk list --mine` shows
@@ -123,6 +125,17 @@ each session starts with it; `tk prime --hook` prints the settings to put in the
   }
 }
 ```
+
+Front-matter values are one line each: `tk set` refuses a value with a
+line break. Quoted values are read as YAML reads them, escapes and all, and
+a note written with CRLF line endings keeps them. `--json` always gives a
+ticket's `priority`, `assignee`, `claimed` and `parent` (null when unset)
+and `blocked_by` (`[]` when empty).
+
+In an iCloud folder with Optimize Mac Storage, a note macOS has evicted is
+only a placeholder, `.Name.md.icloud`, until it's downloaded. tk can't read
+it, but treats its name as taken so no new ticket gets it, `tk show` says
+to run `brctl download` on it, and `tk doctor` reports it.
 
 `tk note ID --as NAME TEXT` adds a line to the ticket's `## Notes` section,
 stamped in UTC like `created`: `- 2026-12-04 15:20Z claude-2: TEXT`. A note

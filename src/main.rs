@@ -7,7 +7,8 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 use ticketmaster::config::{self, Config, Folders};
 use ticketmaster::folder::{
-    Blockers, Claim, Fix, Folder, NOTE_AUTHOR, NewTicket, Scope, Steal, Template, Ticket,
+    Blockers, Claim, Fix, Folder, NOTE_AUTHOR, NewTicket, REFUSED_EXIT, Refused, Scope, Steal,
+    Template, Ticket,
 };
 use ticketmaster::id;
 use ticketmaster::short::{Color, Shorts};
@@ -160,8 +161,8 @@ enum Command {
     Block { ticket: String, blocker: String },
     /// Take BLOCKER off TICKET's blockers
     Unblock { ticket: String, blocker: String },
-    /// Claim a ticket to work on it; fails if someone else holds it or it
-    /// waits on an open blocker
+    /// Claim a ticket to work on it; fails with exit code 3 if someone else
+    /// holds it or it waits on an open blocker
     Claim {
         ticket: String,
         /// Who is claiming it, such as claude-2
@@ -201,8 +202,18 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             eprintln!("tk: {e:#}");
-            ExitCode::from(2)
+            exit_code(&e)
         }
+    }
+}
+
+/// The exit code for an error: `REFUSED_EXIT` when a claim was turned down
+/// (someone holds the ticket, or it waits on an open blocker), else 2.
+fn exit_code(e: &anyhow::Error) -> ExitCode {
+    if e.downcast_ref::<Refused>().is_some() {
+        ExitCode::from(REFUSED_EXIT)
+    } else {
+        ExitCode::from(2)
     }
 }
 
@@ -964,5 +975,13 @@ mod tests {
             claims_table(&folder.claims_at(now).unwrap(), &folder.config),
             "kkkk  claude-2  2026-12-01T00:00:00Z  Job  (stale)\n      last note: 2026-12-01 09:00 claude-2: Started.\n"
         );
+    }
+
+    #[test]
+    fn a_refused_claim_exits_3_and_other_errors_2() {
+        // Regression: a claim conflict exited 2, like a usage error.
+        let refused = anyhow::Error::new(Refused("DCV-kkkk is claimed by a".into()));
+        assert_eq!(exit_code(&refused), ExitCode::from(3));
+        assert_eq!(exit_code(&anyhow::anyhow!("no ticket")), ExitCode::from(2));
     }
 }
