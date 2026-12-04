@@ -22,11 +22,12 @@ tk new "Title" --kind bug --no-template   # skip the kind's template, keep the f
 tk set DCV-kqzv status=doing    # any front-matter field; status, kind and priority are checked
 tk set DCV-lmxt parent=DCV-kqzv # make it part of another ticket; `parent=` takes it away
 tk note DCV-kqzv --as claude-2 "Reproduced it; the lock fixes it."
-                                # or --body-file -; TK_AS sets the author
-tk ready                        # open tickets nobody has claimed and nothing open blocks; --json
+                                # or --body-file -; the author (--as or TK_AS) is required
+tk ready                        # tickets to pick up: past draft, unclaimed, unblocked, no open children; --json
 tk claims                       # who holds which open ticket, since when, and their last note
-tk claim DCV-kqzv --as claude-2 # take it before starting (or TK_AS); fails if someone else holds it
-tk release DCV-kqzv             # let go of one you stop working on; status goes back to new
+tk claim DCV-kqzv --as claude-2 # take it before starting (or TK_AS); fails if someone else holds
+                                # it or it waits on an open blocker (--force claims it anyway)
+tk release DCV-kqzv --as claude-2  # let go of one you stop working on; doing goes back to new
 tk list --mine --as claude-2    # the tickets assigned to you
 tk block DCV-lmxt DCV-kqzv      # DCV-kqzv must close before DCV-lmxt can start
 tk unblock DCV-lmxt DCV-kqzv
@@ -34,7 +35,7 @@ tk blocked                      # open tickets waiting on an open blocker, and w
 tk doctor                       # report duplicate ids, notes with no id, bad statuses, broken links,
                                 # missing blockers, circles of blockers, and claims gone quiet
 tk config                       # the folder's prefix, statuses, kinds and priorities
-tk prime                        # a short summary: rules, claims, top ready, blocked
+tk prime                        # a short summary: rules, claims, top ready, blocked (nothing if no folder)
 tk prime --hook                 # the Claude Code settings that run tk prime at session start
 tk ui --watch                   # for the user: a read-only dashboard; agents don't need it
 ```
@@ -62,8 +63,10 @@ in prose, commits and views, such as `DCV-kqzv`. Names never change, so
 they are safe to quote.
 
 Any command that takes a ticket also takes a prefix of the letters after
-the folder's prefix, such as `kq`, when no other ticket starts with it; an
-ambiguous prefix fails and lists the candidates. Numbered names such as
+the folder's prefix, such as `kq`, when no other ticket starts with it, or
+when the ticket is the only open one that does (closed tickets give way, as
+hidden commits do in jj); an ambiguous prefix fails and lists the
+candidates. Numbered names such as
 `DCV-42` match only whole. `tk list`, `tk show` and `tk new` highlight the
 shortest prefix that works on a terminal, and `--json` gives it as `short`.
 Quote full names in prose, since a prefix stops being unique as tickets
@@ -73,18 +76,24 @@ are added.
 
 Several agents may share a folder, so claim a ticket before you start on
 it, and pick from `tk ready` (or check `tk claims`) rather than from
-`tk list`: ready leaves out tickets someone has claimed and tickets still
-waiting on an open blocker. Set `TK_AS` to your name once per session.
+`tk list`: ready leaves out drafts, tickets someone has claimed or that are
+already in the claimed status, tickets still waiting on an open blocker,
+and parents with open children, which are umbrellas rather than work. Set
+`TK_AS` to your name once per session.
 
 `tk claim` sets the status to the folder's claimed status (`doing` by
 default), `assignee` to your name and `claimed` to now. If it fails because
-someone else holds the ticket, pick another. Release a ticket you stop
+someone else holds the ticket, or because it waits on an open blocker, pick
+another; don't `--force` unless the user asks. Release a ticket you stop
 working on without finishing; when you finish, set its status to done and
-leave the assignee as the record of who did it.
+leave the assignee as the record of who did it. `tk release` notes who
+released the ticket and who held it, and fails on a ticket nobody holds.
 
 `tk doctor` reports a claim with no note for longer than `stale_claim` (24
 hours by default) as probably abandoned. Don't take one over unless the user
 asks; `tk claim --steal` does, and records in a note whom it was taken from.
+Releasing someone else's claim with `tk release` is likewise only for when
+the user asks, such as to recover from an agent that died.
 
 Blockers are a `blocked_by` list of links in front matter. Change them with
 `tk block` and `tk unblock`, not `tk set`. `tk show` lists a ticket's
@@ -100,8 +109,9 @@ blockers and what it blocks.
 - Don't edit `id` or `created`. To change a ticket's prose, edit its file
   directly; tk only manages the front matter.
 - Record progress and findings with `tk note`, not by rewriting the
-  ticket's prose. It adds a timestamped line under `## Notes`, above
-  `## Related`. Sign notes with `--as` or `TK_AS`.
+  ticket's prose. It adds a line stamped in UTC, such as
+  `- 2026-12-04 15:20Z claude-2: Found it.`, under `## Notes`, above
+  `## Related`. Every note is signed: `--as` or `TK_AS` is required.
 - When you finish a ticket, leave a note saying what changed and where.
 - Only the agent that implements a ticket marks it done, unless the user
   says otherwise.

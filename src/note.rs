@@ -238,15 +238,12 @@ pub fn rewrite_links(text: &str, from: &str, to: &str) -> String {
 /// The heading of the section notes are kept under.
 pub const NOTES: &str = "## Notes";
 
-/// One note as a list item: `- 2026-12-04 15:20 claude-2: text`. Further
+/// One note as a list item: `- 2026-12-04 15:20Z claude-2: text`. Further
 /// lines of a long note are indented so they stay in the item.
-pub fn note_entry(stamp: &str, author: Option<&str>, text: &str) -> String {
+pub fn note_entry(stamp: &str, author: &str, text: &str) -> String {
     let mut lines = text.trim().lines();
     let first = lines.next().unwrap_or("");
-    let mut entry = match author.map(str::trim).filter(|a| !a.is_empty()) {
-        Some(author) => format!("- {stamp} {author}: {first}\n"),
-        None => format!("- {stamp}: {first}\n"),
-    };
+    let mut entry = format!("- {stamp} {}: {first}\n", author.trim());
     for line in lines {
         let line = line.trim_end();
         if line.is_empty() {
@@ -459,16 +456,12 @@ mod tests {
     #[test]
     fn a_note_entry_names_its_time_and_author() {
         assert_eq!(
-            note_entry("2026-12-04 15:20", Some("claude-2"), "  Reproduced it.\n"),
-            "- 2026-12-04 15:20 claude-2: Reproduced it.\n"
-        );
-        assert_eq!(
-            note_entry("2026-12-04 15:20", None, "Alone."),
-            "- 2026-12-04 15:20: Alone.\n"
+            note_entry("2026-12-04 15:20Z", "claude-2", "  Reproduced it.\n"),
+            "- 2026-12-04 15:20Z claude-2: Reproduced it.\n"
         );
         // Later lines stay inside the list item.
         assert_eq!(
-            note_entry("T", Some("a"), "One.\n\nTwo.\n"),
+            note_entry("T", "a", "One.\n\nTwo.\n"),
             "- T a: One.\n\n  Two.\n"
         );
     }

@@ -6,7 +6,9 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use ticketmaster::config::{self, Config, Folders};
-use ticketmaster::folder::{Claim, Fix, Folder, NewTicket, Scope, Steal, Template, Ticket};
+use ticketmaster::folder::{
+    Blockers, Claim, Fix, Folder, NOTE_AUTHOR, NewTicket, Scope, Steal, Template, Ticket,
+};
 use ticketmaster::id;
 use ticketmaster::short::{Color, Shorts};
 
@@ -103,7 +105,7 @@ enum Command {
         /// Read the note from a file, or `-` for stdin
         #[arg(long)]
         body_file: Option<PathBuf>,
-        /// Who is writing it, such as claude-2
+        /// Who is writing it, such as claude-2 (required)
         #[arg(long = "as", env = "TK_AS")]
         author: Option<String>,
     },
@@ -142,7 +144,7 @@ enum Command {
     },
     /// Print the instructions for agents
     Skill,
-    /// Open tickets nobody has claimed whose blockers are all closed
+    /// Open tickets to pick up: past draft, unclaimed, unblocked, with no open children
     Ready {
         #[arg(long)]
         json: bool,
@@ -156,7 +158,8 @@ enum Command {
     Block { ticket: String, blocker: String },
     /// Take BLOCKER off TICKET's blockers
     Unblock { ticket: String, blocker: String },
-    /// Claim a ticket to work on it; fails if someone else holds it
+    /// Claim a ticket to work on it; fails if someone else holds it or it
+    /// waits on an open blocker
     Claim {
         ticket: String,
         /// Who is claiming it, such as claude-2
@@ -165,9 +168,18 @@ enum Command {
         /// Take it from whoever holds it, noting whom it was taken from
         #[arg(long)]
         steal: bool,
+        /// Claim it even though it waits on an open blocker
+        #[arg(long)]
+        force: bool,
     },
-    /// Let go of a claimed ticket, putting its status back to new_status
-    Release { ticket: String },
+    /// Let go of a claim, anyone's, noting who released it; a claimed
+    /// status goes back to new_status
+    Release {
+        ticket: String,
+        /// Who is releasing it, such as claude-2
+        #[arg(long = "as", env = "TK_AS")]
+        author: Option<String>,
+    },
     /// Open claimed tickets: who holds each, since when, and the last note
     Claims {
         #[arg(long)]
@@ -404,12 +416,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 (None, Some(p)) => read_body_file(&p)?,
                 (None, None) => bail!("give the note's text or --body-file"),
             };
-            let t = folder.note(
-                &ticket,
-                author.as_deref(),
-                &text,
-                &ticketmaster::folder::note_stamp(),
-            )?;
+            let Some(author) = author else {
+                bail!(NOTE_AUTHOR);
+            };
+            let t = folder.note(&ticket, &author, &text, &ticketmaster::folder::note_stamp())?;
             println!("{} {}", t.id, t.path.display());
         }
         Command::Doctor { fix, json } => {
@@ -504,13 +514,25 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             ticket,
             author,
             steal,
+            force,
         } => {
             let folder = open()?;
             let Some(author) = author else {
                 bail!("say who is claiming it with --as NAME or TK_AS");
             };
             let steal = if steal { Steal::Yes } else { Steal::No };
-            let c = folder.claim(&ticket, &author, steal, &ticketmaster::folder::note_stamp())?;
+            let blockers = if force {
+                Blockers::Ignore
+            } else {
+                Blockers::Refuse
+            };
+            let c = folder.claim(
+                &ticket,
+                &author,
+                steal,
+                blockers,
+                &ticketmaster::folder::note_stamp(),
+            )?;
             let from = c
                 .from
                 .map(|f| format!(", taken from {f}"))
@@ -522,21 +544,19 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 c.ticket.path.display()
             );
         }
-        Command::Release { ticket } => {
+        Command::Release { ticket, author } => {
             let folder = open()?;
-            let (t, from) = folder.release(&ticket)?;
-            match from {
-                Some(f) => println!(
-                    "{} released by {f}; it's {} again",
-                    t.id,
-                    t.status.as_deref().unwrap_or("-")
-                ),
-                None => println!(
-                    "{} wasn't claimed; it's {}",
-                    t.id,
-                    t.status.as_deref().unwrap_or("-")
-                ),
-            }
+            let Some(author) = author else {
+                bail!("say who is releasing it with --as NAME or TK_AS");
+            };
+            let r = folder.release(&ticket, &author, &ticketmaster::folder::note_stamp())?;
+            println!(
+                "{} released by {} from {}; it's {}",
+                r.ticket.id,
+                author.trim(),
+                r.from,
+                r.ticket.status.as_deref().unwrap_or("-")
+            );
         }
         Command::Claims { json } => {
             let folder = open()?;
@@ -548,7 +568,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
         }
         Command::Prime { hook: true } => print!("{}", ticketmaster::prime::HOOK),
-        Command::Prime { hook: false } => print!("{}", ticketmaster::prime::summary(&open()?)?),
+        Command::Prime { hook: false } => {
+            print!("{}", prime(cli.dir.as_deref(), &cwd, &folders)?)
+        }
         Command::Adopt { path, kind } => {
             let folder = open()?;
             let t = folder.adopt(&path, kind.as_deref(), &mut id::draw)?;
@@ -556,6 +578,17 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// What `tk prime` prints: the folder's summary, or nothing when there's no
+/// ticket folder here, since it runs from a SessionStart hook in every
+/// project and a failure there is noise. A folder that's there but broken
+/// still fails.
+fn prime(dir: Option<&Path>, cwd: &Path, folders: &Folders) -> anyhow::Result<String> {
+    let Ok(dir) = config::find_folder(dir, cwd, folders) else {
+        return Ok(String::new());
+    };
+    ticketmaster::prime::summary(&Folder::open(&dir)?)
 }
 
 /// A ticket as JSON, with `short`: the letters of its name to type, or null
@@ -756,7 +789,7 @@ mod tests {
     #[test]
     fn the_table_shows_priorities_only_where_the_folder_has_them() {
         let tickets = tickets();
-        let shorts = Shorts::new("DCV", &tickets);
+        let shorts = Shorts::new(&Config::starter("DCV"), &tickets);
         let table =
             |tickets: &[Ticket], config: &Config| table(tickets, config, &shorts, Color::Off);
         let mut config = Config::starter("DCV");
@@ -842,12 +875,28 @@ mod tests {
         let base = folder.find("kkkk").unwrap();
         assert_eq!(blockers_section(&blockers_of(&base, &all), &[]), "");
 
-        let shorts = Shorts::new("DCV", &all);
+        let shorts = Shorts::new(&folder.config, &all);
         let blocked = folder.blocked().unwrap();
         assert_eq!(
             blocked_table(&blocked, &folder.config, &shorts, Color::Off),
             "DCV-llll  todo  -  Middle  ← DCV-zzzz\nDCV-mmmm  todo  -  Top  ← DCV-llll\n"
         );
+    }
+
+    #[test]
+    fn prime_prints_nothing_without_a_ticket_folder() {
+        let cwd = tempfile::tempdir().unwrap();
+        assert_eq!(prime(None, cwd.path(), &Folders::default()).unwrap(), "");
+        // A folder that's found is summarised, and a broken one still fails.
+        std::fs::write(
+            cwd.path().join(config::FILE),
+            toml::to_string(&Config::starter("DCV")).unwrap(),
+        )
+        .unwrap();
+        let got = prime(None, cwd.path(), &Folders::default()).unwrap();
+        assert!(got.starts_with("# Tickets: DCV\n"), "{got}");
+        std::fs::write(cwd.path().join(config::FILE), "prefix = \"\"\n").unwrap();
+        assert!(prime(None, cwd.path(), &Folders::default()).is_err());
     }
 
     #[test]

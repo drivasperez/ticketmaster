@@ -9,15 +9,15 @@ tk new "Title" --kind bug --body "What is wrong."
 tk list
 tk set DCV-kqzv status=doing
 tk show kq                      # a unique prefix of the letters works too
-tk note DCV-kqzv --as claude-2 "Found it in note.rs"   # or --body-file -, TK_AS
+tk note DCV-kqzv --as claude-2 "Found it in note.rs"   # or --body-file -; --as or TK_AS is required
 tk set DCV-kqzv priority=p1     # if .tk.toml lists priorities
 tk new "Part of it" --kind feature --parent DCV-kqzv
 tk list --parent DCV-kqzv       # its children; tk show lists them too
 tk block DCV-lmxt DCV-kqzv      # DCV-kqzv must close first; tk unblock undoes it
-tk ready                        # open, unclaimed, and nothing open blocks it
+tk ready                        # what to pick up: past draft, unclaimed, unblocked, no open children
 tk blocked                      # open tickets waiting on open blockers
-tk claim DCV-kqzv --as claude-2 # or TK_AS; fails if someone else holds it
-tk release DCV-kqzv
+tk claim DCV-kqzv --as claude-2 # or TK_AS; fails if someone else holds it or a blocker is open
+tk release DCV-kqzv --as claude-2
 tk claims                       # who holds what, since when, last note
 tk doctor
 tk prime                        # a short summary for an agent's context
@@ -28,7 +28,10 @@ tk skill                        # instructions for agents
 
 `tk list`, `tk show`, `tk new` and `tk ui` highlight, as jj does for
 change IDs, the shortest prefix of its letters that no other ticket shares, which
-any command accepts in place of the full name. Colour is off when stdout
+any command accepts in place of the full name. As jj passes over hidden
+commits, an open ticket's prefix only has to set it apart from the other
+open tickets: a prefix that several tickets share names the one that's open
+when the rest are closed. Colour is off when stdout
 isn't a terminal or `NO_COLOR` is set; `--json` gives the prefix as `short`
 (null for numbered names).
 
@@ -67,10 +70,20 @@ blockers and what it blocks, and `tk doctor` reports a blocker that names no
 ticket and blockers that go round in a circle. In `tk ui` a blocked ticket
 is dimmed and its detail pane names its blockers.
 
+`tk ready` lists the open tickets to pick up: those whose status isn't
+before `new_status` (so not drafts), that nobody holds and that aren't in
+the claimed status, whose blockers are all closed, and that have no open
+children, since a parent with open children is an umbrella rather than work.
+
 `tk claim ID --as NAME` (or `TK_AS`) sets the status to `claimed_status`,
 `assignee: NAME` and `claimed: TIMESTAMP`, under the folder's lock, and fails
-if someone else holds the open ticket. `tk release` clears both and puts the
-status back to `new_status`; closing a ticket keeps its assignee as a record.
+if someone else holds the open ticket or it waits on an open blocker (which
+it names; `--force` claims it anyway). `tk release ID --as NAME` clears both,
+puts the status back to `new_status` if it's still `claimed_status`, and
+notes who released it from whom, such as `Released by dan (held by claude-2
+since 2026-12-04T15:20:00Z).` Anyone may release anyone's claim, so a claim
+left by an agent that died can be recovered; releasing a ticket nobody holds
+fails. Closing a ticket keeps its assignee as a record.
 `tk claims` lists the claims with their last note, `tk list --mine` shows
 yours, and `a` in `tk ui` filters by assignee. `tk doctor` reports claims
 with no claim or note for longer than `stale_claim` as probably abandoned;
@@ -85,8 +98,9 @@ stale_claim = "24h"             # the default; "2d", "36h" and so on
 `tk prime` prints a markdown summary for an agent starting work: the
 folder's statuses and kinds, the claims, the ten most important ready
 tickets and the blocked ones, kept under about 40 lines however big the
-folder. Run it from a Claude Code `SessionStart` hook so each session starts
-with it; `tk prime --hook` prints the settings to put in the project's
+folder, and nothing at all where there's no ticket folder, so the hook is
+quiet in other projects. Run it from a Claude Code `SessionStart` hook so
+each session starts with it; `tk prime --hook` prints the settings to put in the project's
 `.claude/settings.json` (tk doesn't edit them):
 
 ```json
@@ -98,6 +112,16 @@ with it; `tk prime --hook` prints the settings to put in the project's
   }
 }
 ```
+
+`tk note ID --as NAME TEXT` adds a line to the ticket's `## Notes` section,
+stamped in UTC like `created`: `- 2026-12-04 15:20Z claude-2: TEXT`. A note
+must say who wrote it, with `--as` or `TK_AS`.
+
+Every change to a note happens under the folder's lock, an OS lock on
+`.tk.lock` that the system lets go of if tk dies, and replaces the note in
+one step by writing a temporary file beside it and renaming it over the
+note, so concurrent agents never lose each other's edits and a reader never
+sees half a note.
 
 `tk ui --watch` is meant to stay open on a second screen. Keys that change
 tickets are off, a ticket that changed in the last five minutes carries a

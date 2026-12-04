@@ -240,7 +240,7 @@ impl App {
             .map(|t| self.folder.open_blockers(t, &self.tickets))
             .collect();
         self.seen = signature(&self.folder.dir);
-        self.shorts = Shorts::new(&self.folder.config.prefix, &self.tickets);
+        self.shorts = Shorts::new(&self.folder.config, &self.tickets);
         self.modified = self
             .tickets
             .iter()
@@ -611,7 +611,7 @@ impl App {
     }
 
     /// The columns grouped by assignee: one per name holding open tickets,
-    /// then the open tickets nobody holds whose blockers are all closed.
+    /// then the ready ones, as `tk ready` gives them.
     fn by_assignee(&self) -> Vec<(String, Vec<usize>)> {
         let config = &self.folder.config;
         let open: Vec<usize> = (0..self.tickets.len())
@@ -637,7 +637,7 @@ impl App {
             .collect();
         let ready = open
             .into_iter()
-            .filter(|&i| !self.folder.is_claimed(&self.tickets[i]) && self.blockers[i].is_empty())
+            .filter(|&i| self.folder.is_ready(&self.tickets[i], &self.tickets))
             .collect();
         out.push(("ready, unclaimed".into(), ready));
         out
@@ -2320,16 +2320,15 @@ mod tests {
             [
                 ("@agent-a".into(), vec!["DCV-nnnn".to_owned()]),
                 ("@agent-b".into(), vec!["DCV-oooo".into()]),
-                (
-                    "ready, unclaimed".into(),
-                    vec!["DCV-kkkk".into(), "DCV-llll".into()]
-                ),
+                // DCV-llll is doing, the claimed status, so it isn't ready
+                // even with no assignee.
+                ("ready, unclaimed".into(), vec!["DCV-kkkk".into()]),
             ]
         );
         let s = screen(&mut app);
         assert!(s.contains("who · changed"), "{s}");
         assert!(s.contains("@agent-a · 1"), "{s}");
-        assert!(s.contains("ready, unclaimed · 2"), "{s}");
+        assert!(s.contains("ready, unclaimed · 1"), "{s}");
         assert!(s.contains("DCV-nnnn doing"), "{s}");
         press(&mut app, "b");
         assert_eq!(app.arrange, Arrange::Board);

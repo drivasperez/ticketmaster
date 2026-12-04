@@ -71,21 +71,34 @@ pub fn shortest_unique(parts: &[&str]) -> Vec<usize> {
         .iter()
         .enumerate()
         .map(|(i, part)| {
-            if is_number(part) {
-                return part.len();
-            }
-            (1..part.len())
-                .filter(|&n| part.is_char_boundary(n))
-                .find(|&n| {
-                    let want = &part[..n];
-                    parts
-                        .iter()
-                        .enumerate()
-                        .all(|(j, other)| j == i || matches(want, other) == Match::None)
-                })
-                .unwrap_or(part.len())
+            let others: Vec<&str> = parts
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .map(|(_, p)| *p)
+                .collect();
+            unique_len(part, &others)
         })
         .collect()
+}
+
+/// How much of the lowercased name part `part` names it apart from
+/// `others`: the shortest prefix, at least one letter, that `matches` none
+/// of them. A numbered part, or one no prefix singles out, gets its whole
+/// length.
+pub fn unique_len(part: &str, others: &[&str]) -> usize {
+    if is_number(part) {
+        return part.len();
+    }
+    (1..part.len())
+        .filter(|&n| part.is_char_boundary(n))
+        .find(|&n| {
+            let want = &part[..n];
+            others
+                .iter()
+                .all(|other| matches(want, other) == Match::None)
+        })
+        .unwrap_or(part.len())
 }
 
 /// A sort key that puts `DCV-9` before `DCV-10`, and letter names after

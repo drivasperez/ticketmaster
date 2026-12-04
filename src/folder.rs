@@ -1,8 +1,9 @@
 //! A folder of tickets: reading them, and every change tk makes to it.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail};
@@ -41,6 +42,9 @@ pub struct Ticket {
     pub path: PathBuf,
 }
 
+/// What a note without an author is told.
+pub const NOTE_AUTHOR: &str = "say who is writing the note with --as NAME or TK_AS";
+
 /// The front-matter field listing a ticket's blockers.
 pub const BLOCKED_BY: &str = "blocked_by";
 
@@ -49,6 +53,21 @@ pub const BLOCKED_BY: &str = "blocked_by";
 pub enum Steal {
     No,
     Yes,
+}
+
+/// Whether `claim` may take a ticket that waits on an open blocker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blockers {
+    Refuse,
+    Ignore,
+}
+
+/// What `release` did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Released {
+    pub ticket: Ticket,
+    /// Who held it.
+    pub from: String,
 }
 
 /// What `claim` did.
@@ -63,7 +82,7 @@ pub struct Claimed {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Claim {
     pub ticket: Ticket,
-    /// The last note's first line, such as `2026-12-04 15:20 claude-2: Found it.`
+    /// The last note's first line, such as `2026-12-04 15:20Z claude-2: Found it.`
     pub last_note: Option<String>,
     /// Whether it has gone longer than `stale_claim` without a note.
     pub stale: bool,
@@ -323,8 +342,9 @@ impl Folder {
 
     /// The ticket a reference names: its full id, or the part after the
     /// prefix, in any case, or a prefix of that part that no other ticket
-    /// shares (`kq` for `DCV-kqzv`). A whole name wins over a prefix.
-    /// Numbered names match only whole.
+    /// shares (`kq` for `DCV-kqzv`), or no other open ticket shares when
+    /// the ticket is open. A whole name wins over a prefix. Numbered names
+    /// match only whole.
     pub fn find(&self, reference: &str) -> anyhow::Result<Ticket> {
         let (tickets, _) = self.scan()?;
         let want = id::suffix(&self.config.prefix, reference).to_ascii_lowercase();
@@ -346,9 +366,15 @@ impl Folder {
                 ),
             };
         }
+        // As jj passes over hidden commits, a prefix several tickets share
+        // names the one that's open when the others are closed.
+        let open: Vec<usize> = (0..prefixed.len())
+            .filter(|&i| !self.config.is_closed(prefixed[i].status.as_deref()))
+            .collect();
         match prefixed.len() {
             0 => bail!("no ticket {reference} in {}", self.dir.display()),
             1 => Ok(prefixed.remove(0)),
+            _ if open.len() == 1 => Ok(prefixed.remove(open[0])),
             n => {
                 prefixed.sort_by_key(|t| id::natural(&t.id));
                 let candidates: Vec<String> = prefixed
@@ -471,6 +497,7 @@ impl Folder {
     /// Sets front-matter fields on a ticket, checking status and kind, and
     /// says what each was before.
     pub fn set(&self, reference: &str, fields: &[(String, String)]) -> anyhow::Result<Set> {
+        let _lock = Lock::take(&self.dir)?;
         let ticket = self.find(reference)?;
         let mut text = fs::read_to_string(&ticket.path)?;
         let mut changes = Vec::new();
@@ -516,23 +543,27 @@ impl Folder {
             }
             text = note::set_field(&text, key, value);
         }
-        fs::write(&ticket.path, &text)?;
+        replace_note(&ticket.path, &text)?;
         Ok(Set {
             ticket: read_ticket(&ticket.path, &text).expect("setting fields keeps the id"),
             changes,
         })
     }
 
-    /// Adds a timestamped note to a ticket's `## Notes` section, making the
-    /// section above the footer's heading if it's missing. Only that section
-    /// changes.
+    /// Adds a note by `author`, stamped `stamp`, to a ticket's `## Notes`
+    /// section, making the section above the footer's heading if it's
+    /// missing. Only that section changes.
     pub fn note(
         &self,
         reference: &str,
-        author: Option<&str>,
+        author: &str,
         text: &str,
         stamp: &str,
     ) -> anyhow::Result<Ticket> {
+        let author = author.trim();
+        if author.is_empty() {
+            bail!(NOTE_AUTHOR);
+        }
         if text.trim().is_empty() {
             bail!("the note is empty");
         }
@@ -541,7 +572,7 @@ impl Folder {
         let before = fs::read_to_string(&ticket.path)?;
         let entry = note::note_entry(stamp, author, text);
         let after = note::add_note(&before, &entry, &self.footer_heading());
-        fs::write(&ticket.path, &after)?;
+        replace_note(&ticket.path, &after)?;
         Ok(ticket)
     }
 
@@ -781,7 +812,7 @@ impl Folder {
                 text = note::set_field(&text, "created", &now());
             }
             text = self.with_config_tags(&text);
-            fs::write(&stray.path, &text)?;
+            replace_note(&stray.path, &text)?;
             renamed.push(self.rename(&stray.path, &name, &name)?);
         }
         Ok(renamed)
@@ -814,7 +845,7 @@ impl Folder {
         if target.exists() {
             bail!("{} already exists", target.display());
         }
-        fs::write(&target, &text)?;
+        replace_note(&target, &text)?;
         fs::remove_file(path)?;
         Ok(read_ticket(&target, &text).expect("an adopted note has an id"))
     }
@@ -839,7 +870,7 @@ impl Folder {
     /// it from the folder's other notes.
     fn rename(&self, path: &Path, old: &str, name: &str) -> anyhow::Result<Renamed> {
         let text = fs::read_to_string(path)?;
-        fs::write(path, note::set_field(&text, "id", name))?;
+        replace_note(path, &note::set_field(&text, "id", name))?;
         let old_stem = stem(path);
         let title = strip_name(&old_stem, &self.config.prefix);
         let title = if title.is_empty() || title == old {
@@ -858,7 +889,7 @@ impl Folder {
                 let text = fs::read_to_string(&other)?;
                 let new = note::rewrite_links(&text, &old_stem, &new_stem);
                 if new != text {
-                    fs::write(&other, new)?;
+                    replace_note(&other, &new)?;
                 }
             }
         }
@@ -893,14 +924,34 @@ impl Folder {
             .collect()
     }
 
-    /// Open tickets nobody has claimed whose blockers are all closed, in
-    /// list order: what an agent can pick up now.
+    /// Whether an agent can pick `t` up now, judged among `all` the
+    /// folder's tickets: it's open, its status isn't before `new_status`
+    /// (so not a draft), nobody holds it and it isn't in the claimed
+    /// status, its blockers are all closed, and it has no open children (a
+    /// parent with open children is an umbrella, not work).
+    pub fn is_ready(&self, t: &Ticket, all: &[Ticket]) -> bool {
+        let c = &self.config;
+        let status = t.status.as_deref();
+        let claimed = c.claimed_status();
+        !c.is_closed(status)
+            && c.status_rank(status) >= c.status_rank(Some(&c.new_status))
+            && t.assignee.is_none()
+            // A folder whose only open status is new_status claims into it.
+            && (claimed == c.new_status || status != Some(claimed))
+            && self.open_blockers(t, all).is_empty()
+            && !all.iter().any(|o| {
+                o.parent.as_ref().is_some_and(|p| p.eq_ignore_ascii_case(&t.id))
+                    && !c.is_closed(o.status.as_deref())
+            })
+    }
+
+    /// The tickets `is_ready` accepts, in list order: what an agent can
+    /// pick up now.
     pub fn ready(&self) -> anyhow::Result<Vec<Ticket>> {
         let all = self.list(Scope::All)?;
         Ok(all
             .iter()
-            .filter(|t| !self.config.is_closed(t.status.as_deref()))
-            .filter(|t| !self.is_claimed(t) && self.open_blockers(t, &all).is_empty())
+            .filter(|t| self.is_ready(t, &all))
             .cloned()
             .collect())
     }
@@ -966,7 +1017,7 @@ impl Folder {
         let mut items = note::list(&text, BLOCKED_BY);
         items.push(parent_link(&blocker));
         let text = note::set_list(&text, BLOCKED_BY, &items);
-        fs::write(&ticket.path, &text)?;
+        replace_note(&ticket.path, &text)?;
         Ok(read_ticket(&ticket.path, &text).expect("blocking keeps the id"))
     }
 
@@ -994,19 +1045,21 @@ impl Folder {
         } else {
             note::set_list(&text, BLOCKED_BY, &kept)
         };
-        fs::write(&ticket.path, &text)?;
+        replace_note(&ticket.path, &text)?;
         Ok(read_ticket(&ticket.path, &text).expect("unblocking keeps the id"))
     }
 
     /// Claims an open ticket for `name`: sets its status to the config's
     /// claimed status, `assignee` to `name` and `claimed` to now, all under
     /// the folder's lock. Fails if someone else holds it, unless stealing,
-    /// which records whom it was taken from in a note stamped `stamp`.
+    /// which records whom it was taken from in a note stamped `stamp`, and
+    /// fails if it waits on an open blocker, unless forced.
     pub fn claim(
         &self,
         reference: &str,
         name: &str,
         steal: Steal,
+        blockers: Blockers,
         stamp: &str,
     ) -> anyhow::Result<Claimed> {
         let name = name.trim();
@@ -1037,25 +1090,42 @@ impl Folder {
             },
             _ => None,
         };
+        if blockers == Blockers::Refuse {
+            let (tickets, _) = self.scan()?;
+            let open = self.open_blockers(&ticket, &tickets);
+            if !open.is_empty() {
+                bail!(
+                    "{} waits on {}, still open; pick another with `tk ready`, or claim it anyway with --force",
+                    ticket.id,
+                    open.join(", ")
+                );
+            }
+        }
         let mut text = fs::read_to_string(&ticket.path)?;
         text = note::set_field(&text, "status", self.config.claimed_status());
         text = note::set_field(&text, "assignee", name);
         text = note::set_field(&text, "claimed", &now());
         if let Some(holder) = &from {
-            let entry =
-                note::note_entry(stamp, Some(name), &format!("Took this over from {holder}."));
+            let entry = note::note_entry(stamp, name, &format!("Took this over from {holder}."));
             text = note::add_note(&text, &entry, &self.footer_heading());
         }
-        fs::write(&ticket.path, &text)?;
+        replace_note(&ticket.path, &text)?;
         Ok(Claimed {
             ticket: read_ticket(&ticket.path, &text).expect("claiming keeps the id"),
             from,
         })
     }
 
-    /// Lets go of a claim: clears `assignee` and `claimed` and puts the
-    /// status back to `new_status`. Gives the ticket and who held it.
-    pub fn release(&self, reference: &str) -> anyhow::Result<(Ticket, Option<String>)> {
+    /// Lets go of a claim on behalf of `by`, who needn't be the holder (an
+    /// agent that died can't release its own): clears `assignee` and
+    /// `claimed`, puts the status back to `new_status` if it's the claimed
+    /// status, and notes who released it from whom, stamped `stamp`. Fails,
+    /// changing nothing, on a ticket nobody holds.
+    pub fn release(&self, reference: &str, by: &str, stamp: &str) -> anyhow::Result<Released> {
+        let by = by.trim();
+        if by.is_empty() {
+            bail!("say who is releasing it with --as NAME or TK_AS");
+        }
         let _lock = Lock::take(&self.dir)?;
         let ticket = self.find(reference)?;
         if self.config.is_closed(ticket.status.as_deref()) {
@@ -1064,15 +1134,31 @@ impl Folder {
                 ticket.id
             );
         }
+        let Some(holder) = ticket.assignee.clone() else {
+            bail!("{} isn't claimed", ticket.id);
+        };
         let mut text = fs::read_to_string(&ticket.path)?;
-        text = note::set_field(&text, "status", &self.config.new_status);
+        if ticket.status.as_deref() == Some(self.config.claimed_status()) {
+            text = note::set_field(&text, "status", &self.config.new_status);
+        }
         text = note::remove_field(&text, "assignee");
         text = note::remove_field(&text, "claimed");
-        fs::write(&ticket.path, &text)?;
-        Ok((
-            read_ticket(&ticket.path, &text).expect("releasing keeps the id"),
-            ticket.assignee,
-        ))
+        let since = ticket
+            .claimed
+            .as_deref()
+            .map(|c| format!(" since {c}"))
+            .unwrap_or_default();
+        let entry = note::note_entry(
+            stamp,
+            by,
+            &format!("Released by {by} (held by {holder}{since})."),
+        );
+        text = note::add_note(&text, &entry, &self.footer_heading());
+        replace_note(&ticket.path, &text)?;
+        Ok(Released {
+            ticket: read_ticket(&ticket.path, &text).expect("releasing keeps the id"),
+            from: holder,
+        })
     }
 
     /// Open claimed tickets in list order, with each one's last note and
@@ -1116,15 +1202,17 @@ fn last_touched(t: &Ticket) -> anyhow::Result<jiff::Timestamp> {
         .unwrap_or_else(jiff::Timestamp::now))
 }
 
-/// The time a note entry was stamped, read as local time as `note_stamp`
-/// writes it.
+/// The time a note entry was stamped: UTC when the stamp ends in `Z`, as
+/// `note_stamp` writes it, or else local time, as older notes have it.
 fn note_time(entry: &str) -> Option<jiff::Timestamp> {
     let stamp = entry.get(..16)?;
     let civil = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M", stamp).ok()?;
-    civil
-        .to_zoned_datetime(jiff::tz::TimeZone::system())
-        .ok()
-        .map(|z| z.timestamp())
+    let zone = if entry[16..].starts_with('Z') {
+        jiff::tz::TimeZone::UTC
+    } else {
+        jiff::tz::TimeZone::system()
+    };
+    civil.to_zoned_datetime(zone).ok().map(|z| z.timestamp())
 }
 
 /// Every circle of blockers, each once, as names starting from the
@@ -1245,11 +1333,14 @@ fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// The local time to the minute, as notes are stamped.
+/// The time in UTC to the minute, as notes are stamped: `2026-12-04 15:20Z`.
 pub fn note_stamp() -> String {
-    jiff::ZonedDateTime::now()
-        .strftime("%Y-%m-%d %H:%M")
-        .to_string()
+    stamp_of(jiff::Timestamp::now())
+}
+
+/// A note stamp for `t`.
+pub fn stamp_of(t: jiff::Timestamp) -> String {
+    t.strftime("%Y-%m-%d %H:%MZ").to_string()
 }
 
 fn now() -> String {
@@ -1260,52 +1351,73 @@ fn now() -> String {
 }
 
 /// Held while tk changes the folder, so two tk processes don't hand out the
-/// same id. A lock left by a process that died is taken over after a while.
+/// same id or lose each other's edits: an OS advisory lock on `.tk.lock`.
+/// The file stays; the lock goes when the `Lock` drops or the process dies,
+/// so a crashed tk never leaves the folder locked.
 struct Lock {
-    path: PathBuf,
+    _file: File,
 }
 
 const LOCK: &str = ".tk.lock";
-const STALE: Duration = Duration::from_secs(10);
 const WAIT: Duration = Duration::from_secs(5);
 
 impl Lock {
     fn take(dir: &Path) -> anyhow::Result<Lock> {
         let path = dir.join(LOCK);
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("can't open {}", path.display()))?;
         let start = std::time::Instant::now();
         loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut f) => {
-                    let _ = write!(f, "{}", std::process::id());
-                    return Ok(Lock { path });
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    let age = modified(&path).and_then(|m| m.elapsed().ok());
-                    if age.is_some_and(|a| a > STALE) {
-                        let _ = fs::remove_file(&path);
-                        continue;
-                    }
+            match file.try_lock() {
+                Ok(()) => return Ok(Lock { _file: file }),
+                Err(TryLockError::WouldBlock) => {
                     if start.elapsed() > WAIT {
                         bail!(
-                            "another tk is changing {} ({} exists)",
+                            "another tk is changing {} (it holds {})",
                             dir.display(),
                             path.display()
                         );
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                Err(e) => {
-                    return Err(e).with_context(|| format!("can't create {}", path.display()));
+                Err(TryLockError::Error(e)) => {
+                    return Err(e).with_context(|| format!("can't lock {}", path.display()));
                 }
             }
         }
     }
 }
 
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
+/// Replaces the note at `path` with `text` all at once: writes a temporary
+/// file beside it (a dotfile not ending in `.md`, so scans pass it by) and
+/// renames it over the note. A reader sees the old note or the new one,
+/// never half of either. Callers hold the folder's lock.
+fn replace_note(path: &Path, text: &str) -> anyhow::Result<()> {
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(
+        ".{name}.{}-{}.tk-tmp",
+        std::process::id(),
+        COUNT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write = || -> std::io::Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        if let Ok(meta) = fs::metadata(path) {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    };
+    write().map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        anyhow::Error::new(e).context(format!("can't write {}", path.display()))
+    })
 }
 
 /// A new ticket's text below its front matter: the template with `{body}`
@@ -1394,8 +1506,6 @@ mod tests {
         assert!(text.contains(
             "tags:\n  - dcv/ticket\n  - ai-written\n---\nIt breaks.\n\n## Related\n\n- [[dcv]]\n"
         ));
-        // The lock is gone afterwards.
-        assert!(!folder.dir.join(LOCK).exists());
     }
 
     #[test]
@@ -1624,6 +1734,45 @@ mod tests {
         assert!(e.contains("could be any of 2"), "{e}");
         assert!(e.contains("DCV-kqab Two"), "{e}");
         assert!(e.contains("DCV-kqzv One"), "{e}");
+    }
+
+    #[test]
+    fn a_prefix_shared_with_closed_tickets_names_the_open_one() {
+        let (_d, folder) = folder();
+        ticket(&folder, "DCV-kqzv Open", "todo", "");
+        ticket(&folder, "DCV-kqab Closed", "done", "");
+        ticket(&folder, "DCV-kqcd Also closed", "done", "");
+        assert_eq!(folder.find("kq").unwrap().title, "Open");
+        // The highlight agrees: as the one open ticket, k is all it needs.
+        let shorts = crate::short::Shorts::of(&folder).unwrap();
+        assert_eq!(shorts.short("DCV-kqzv"), Some("k"));
+        assert_eq!(folder.find("k").unwrap().title, "Open");
+        assert_eq!(
+            folder
+                .find(shorts.short("DCV-kqab").unwrap())
+                .unwrap()
+                .title,
+            "Closed"
+        );
+        // Two open ones are still ambiguous, and every candidate is listed.
+        ticket(&folder, "DCV-kqef Also open", "draft", "");
+        let e = folder.find("kq").unwrap_err().to_string();
+        assert!(e.contains("could be any of 4"), "{e}");
+        assert!(e.contains("DCV-kqab Closed"), "{e}");
+        // So are closed ones alone.
+        assert!(folder.find("kqa").is_ok());
+        let (_d2, folder) = self::folder();
+        ticket(&folder, "DCV-kqab Closed", "done", "");
+        ticket(&folder, "DCV-kqcd Also closed", "done", "");
+        assert!(folder.find("kq").is_err());
+    }
+
+    #[test]
+    fn a_whole_name_wins_over_an_open_ticket_it_starts() {
+        let (_d, folder) = folder();
+        ticket(&folder, "DCV-kq Short", "done", "");
+        ticket(&folder, "DCV-kqzv Long", "todo", "");
+        assert_eq!(folder.find("kq").unwrap().title, "Short");
     }
 
     #[test]
@@ -2096,22 +2245,83 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_lock_is_taken_over() {
+    fn a_second_taker_waits_until_the_first_lets_go() {
         let (_d, folder) = folder();
-        let lock = folder.dir.join(LOCK);
-        fs::write(&lock, "999999").unwrap();
-        let old = SystemTime::now() - Duration::from_secs(60);
-        fs::File::options()
-            .write(true)
-            .open(&lock)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-        folder
-            .create(&new("X", "bug"), &mut draws(&["kqzv"]))
-            .unwrap();
-        assert!(!lock.exists());
+        let first = Lock::take(&folder.dir).unwrap();
+        let dir = folder.dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let lock = Lock::take(&dir).unwrap();
+            tx.send(std::time::Instant::now()).unwrap();
+            drop(lock);
+        });
+        // The second taker is still waiting while the first holds it.
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        let released = std::time::Instant::now();
+        drop(first);
+        let taken = rx.recv_timeout(WAIT).unwrap();
+        second.join().unwrap();
+        assert!(taken >= released);
+        // The lock file stays, and the next taker gets it at once.
+        assert!(folder.dir.join(LOCK).exists());
+        drop(Lock::take(&folder.dir).unwrap());
     }
+
+    #[test]
+    fn concurrent_sets_and_notes_lose_nothing() {
+        let (_d, folder) = folder();
+        let t = folder
+            .create(&new("Busy", "bug"), &mut draws(&["kqzv"]))
+            .unwrap();
+        let folder = std::sync::Arc::new(folder);
+        const THREADS: usize = 8;
+        const EACH: usize = 10;
+        let handles: Vec<_> = (0..THREADS)
+            .map(|i| {
+                let folder = folder.clone();
+                std::thread::spawn(move || {
+                    for j in 0..EACH {
+                        if i % 2 == 0 {
+                            folder
+                                .set("kqzv", &[(format!("f{i}x{j}"), "v".into())])
+                                .unwrap();
+                        } else {
+                            folder
+                                .note("kqzv", "agent", &format!("n{i}x{j}"), "T")
+                                .unwrap();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let text = fs::read_to_string(&t.path).unwrap();
+        let read = read_ticket(&t.path, &text).expect("the ticket keeps its id");
+        assert_eq!(read.id, "DCV-kqzv");
+        assert_eq!(read.status.as_deref(), Some("todo"));
+        for i in 0..THREADS {
+            for j in 0..EACH {
+                if i % 2 == 0 {
+                    assert_eq!(
+                        note::field(&text, &format!("f{i}x{j}")).as_deref(),
+                        Some("v")
+                    );
+                } else {
+                    assert!(text.contains(&format!("- T agent: n{i}x{j}\n")), "{text}");
+                }
+            }
+        }
+        // No temporary files are left behind.
+        let left: Vec<_> = fs::read_dir(&folder.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tk-tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
     #[test]
     fn notes_go_above_the_footer_and_append_in_order() {
         let (_d, folder) = folder();
@@ -2126,21 +2336,29 @@ mod tests {
             .unwrap();
         let before = fs::read_to_string(&t.path).unwrap();
         folder
-            .note("kqzv", Some("claude-2"), "Found it.", "2026-12-04 15:20")
+            .note("kqzv", "claude-2", "Found it.", "2026-12-04 15:20Z")
             .unwrap();
         folder
-            .note("DCV-kqzv", None, "Fixed in note.rs.\n", "2026-12-04 15:25")
+            .note(
+                "DCV-kqzv",
+                "claude-3",
+                "Fixed in note.rs.\n",
+                "2026-12-04 15:25Z",
+            )
             .unwrap();
         let after = fs::read_to_string(&t.path).unwrap();
         assert_eq!(
             after,
             before.replace(
                 "## Related",
-                "## Notes\n\n- 2026-12-04 15:20 claude-2: Found it.\n- 2026-12-04 15:25: Fixed in note.rs.\n\n## Related"
+                "## Notes\n\n- 2026-12-04 15:20Z claude-2: Found it.\n- 2026-12-04 15:25Z claude-3: Fixed in note.rs.\n\n## Related"
             )
         );
-        assert!(folder.note("kqzv", None, "  \n", "T").is_err());
-        assert!(!folder.dir.join(LOCK).exists());
+        assert!(folder.note("kqzv", "a", "  \n", "T").is_err());
+        // A note must say who wrote it, and nothing changes without one.
+        let err = folder.note("kqzv", " ", "Anonymous.", "T").unwrap_err();
+        assert!(err.to_string().contains("--as NAME or TK_AS"), "{err}");
+        assert_eq!(fs::read_to_string(&t.path).unwrap(), after);
     }
 
     /// Writes a ticket by hand with the given extra front matter.
@@ -2315,7 +2533,13 @@ mod tests {
             .map(|i| {
                 let folder = folder.clone();
                 std::thread::spawn(move || {
-                    folder.claim("kkkk", &format!("agent-{i}"), Steal::No, "T")
+                    folder.claim(
+                        "kkkk",
+                        &format!("agent-{i}"),
+                        Steal::No,
+                        Blockers::Refuse,
+                        "T",
+                    )
                 })
             })
             .collect();
@@ -2333,7 +2557,11 @@ mod tests {
         assert_eq!(t.status.as_deref(), Some("doing"));
         assert!(t.claimed.is_some());
         // Claiming again as the holder is fine.
-        assert!(folder.claim("kkkk", &winner, Steal::No, "T").is_ok());
+        assert!(
+            folder
+                .claim("kkkk", &winner, Steal::No, Blockers::Refuse, "T")
+                .is_ok()
+        );
     }
 
     #[test]
@@ -2343,18 +2571,32 @@ mod tests {
             .create(&new("Job", "bug"), &mut draws(&["kkkk"]))
             .unwrap();
         let before = fs::read_to_string(&t.path).unwrap();
-        folder.claim("kkkk", "a", Steal::No, "T").unwrap();
+        folder
+            .claim("kkkk", "a", Steal::No, Blockers::Refuse, "T")
+            .unwrap();
         assert!(folder.ready().unwrap().is_empty());
         assert_eq!(folder.claims().unwrap().len(), 1);
-        let (t, from) = folder.release("kkkk").unwrap();
-        assert_eq!(from.as_deref(), Some("a"));
+        let claimed = folder.find("kkkk").unwrap().claimed.unwrap();
+        // Anyone may release it, and the note says who and from whom.
+        let r = folder.release("kkkk", "b", "2026-12-04 15:20Z").unwrap();
+        assert_eq!(r.from, "a");
+        let t = r.ticket;
         assert_eq!(t.assignee, None);
-        // Back where it started, byte for byte.
-        assert_eq!(fs::read_to_string(&t.path).unwrap(), before);
+        assert_eq!(t.status.as_deref(), Some("todo"));
+        // Back where it started but for the note.
+        assert_eq!(
+            fs::read_to_string(&t.path).unwrap(),
+            before.replace(
+                "## Related",
+                &format!(
+                    "\n## Notes\n\n- 2026-12-04 15:20Z b: Released by b (held by a since {claimed}).\n\n## Related"
+                )
+            )
+        );
         assert_eq!(names(&folder.ready().unwrap()), ["DCV-kkkk"]);
         assert_eq!(
             folder
-                .claim("kkkk", "b", Steal::No, "T")
+                .claim("kkkk", "b", Steal::No, Blockers::Refuse, "T")
                 .unwrap()
                 .ticket
                 .assignee
@@ -2364,12 +2606,150 @@ mod tests {
     }
 
     #[test]
+    fn releasing_an_unclaimed_ticket_fails_and_changes_nothing() {
+        let (_d, folder) = folder();
+        let t = folder
+            .create(&new("Job", "bug"), &mut draws(&["kkkk"]))
+            .unwrap();
+        let before = fs::read_to_string(&t.path).unwrap();
+        let err = folder.release("kkkk", "a", "T").unwrap_err();
+        assert!(err.to_string().contains("DCV-kkkk isn't claimed"), "{err}");
+        assert_eq!(fs::read_to_string(&t.path).unwrap(), before);
+        // Releasing needs a name too.
+        folder
+            .claim("kkkk", "a", Steal::No, Blockers::Refuse, "T")
+            .unwrap();
+        assert!(folder.release("kkkk", " ", "T").is_err());
+    }
+
+    #[test]
+    fn release_resets_only_the_claimed_status() {
+        let (_d, folder) = folder();
+        // Claimed, then moved on to a status past the claimed one by hand.
+        ticket(
+            &folder,
+            "DCV-kkkk Job",
+            "draft",
+            "assignee: a\nclaimed: 2026-12-01T00:00:00Z\n",
+        );
+        let r = folder.release("kkkk", "a", "T").unwrap();
+        assert_eq!(r.ticket.status.as_deref(), Some("draft"));
+        assert_eq!(r.ticket.assignee, None);
+        assert_eq!(r.ticket.claimed, None);
+        let text = fs::read_to_string(&r.ticket.path).unwrap();
+        assert!(
+            text.contains("- T a: Released by a (held by a since 2026-12-01T00:00:00Z).\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn claim_refuses_a_ticket_with_open_blockers_unless_forced() {
+        let (_d, folder) = folder();
+        ticket(&folder, "DCV-kkkk Base", "todo", "");
+        ticket(&folder, "DCV-mmmm Other", "done", "");
+        ticket(
+            &folder,
+            "DCV-llll Top",
+            "todo",
+            "blocked_by:\n  - \"[[DCV-kkkk Base]]\"\n  - \"[[DCV-mmmm Other]]\"\n",
+        );
+        let path = folder.find("llll").unwrap().path;
+        let before = fs::read_to_string(&path).unwrap();
+        let err = folder
+            .claim("llll", "a", Steal::No, Blockers::Refuse, "T")
+            .unwrap_err()
+            .to_string();
+        // It names the open blocker only.
+        assert!(
+            err.contains("DCV-llll waits on DCV-kkkk, still open"),
+            "{err}"
+        );
+        assert!(!err.contains("DCV-mmmm"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        let c = folder
+            .claim("llll", "a", Steal::No, Blockers::Ignore, "T")
+            .unwrap();
+        assert_eq!(c.ticket.assignee.as_deref(), Some("a"));
+        // Once the blocker closes, no force is needed.
+        folder
+            .set("kkkk", &[("status".into(), "done".into())])
+            .unwrap();
+        folder.release("llll", "a", "T").unwrap();
+        assert!(
+            folder
+                .claim("llll", "b", Steal::No, Blockers::Refuse, "T")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn ready_leaves_out_drafts_claims_umbrellas_and_the_claimed_status() {
+        let (_d, folder) = folder();
+        ticket(&folder, "DCV-kkkk Draft", "draft", "");
+        ticket(&folder, "DCV-llll Plain", "todo", "");
+        // Assigned without the claimed status, and the claimed status
+        // without an assignee: neither is free to pick up.
+        ticket(&folder, "DCV-mmmm Assigned", "todo", "assignee: a\n");
+        ticket(&folder, "DCV-nnnn Doing", "doing", "");
+        // An umbrella with an open child, and one whose children are done.
+        ticket(&folder, "DCV-oooo Umbrella", "todo", "");
+        ticket(
+            &folder,
+            "DCV-pppp Part",
+            "draft",
+            "parent: \"[[DCV-oooo Umbrella]]\"\n",
+        );
+        ticket(&folder, "DCV-qqqq Finished parent", "todo", "");
+        ticket(
+            &folder,
+            "DCV-rrrr Done part",
+            "done",
+            "parent: \"[[DCV-qqqq Finished parent]]\"\n",
+        );
+        let mut ready = names(&folder.ready().unwrap())
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        ready.sort();
+        assert_eq!(ready, ["DCV-llll", "DCV-qqqq"]);
+    }
+
+    #[test]
+    fn a_folder_whose_only_open_status_is_new_has_ready_tickets() {
+        let (_d, mut folder) = folder();
+        folder.config.statuses = vec!["todo".into(), "done".into()];
+        assert_eq!(folder.config.claimed_status(), "todo");
+        ticket(&folder, "DCV-kkkk Job", "todo", "");
+        assert_eq!(names(&folder.ready().unwrap()), ["DCV-kkkk"]);
+        folder
+            .claim("kkkk", "a", Steal::No, Blockers::Refuse, "T")
+            .unwrap();
+        assert!(folder.ready().unwrap().is_empty());
+    }
+
+    #[test]
+    fn note_times_are_utc_when_stamped_so() {
+        let t: jiff::Timestamp = "2026-12-04T15:20:00Z".parse().unwrap();
+        assert_eq!(stamp_of(t), "2026-12-04 15:20Z");
+        assert_eq!(note_time("2026-12-04 15:20Z claude-2: Hi."), Some(t));
+        // Older notes, stamped without a Z, were local time.
+        let local = t
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M")
+            .to_string();
+        assert_eq!(note_time(&format!("{local} claude-2: Hi.")), Some(t));
+    }
+
+    #[test]
     fn closed_tickets_cannot_be_claimed_and_keep_their_assignee() {
         let (_d, folder) = folder();
         folder
             .create(&new("Job", "bug"), &mut draws(&["kkkk"]))
             .unwrap();
-        folder.claim("kkkk", "a", Steal::No, "T").unwrap();
+        folder
+            .claim("kkkk", "a", Steal::No, Blockers::Refuse, "T")
+            .unwrap();
         folder
             .set("kkkk", &[("status".into(), "done".into())])
             .unwrap();
@@ -2377,10 +2757,16 @@ mod tests {
         assert_eq!(t.assignee.as_deref(), Some("a"));
         assert!(!folder.is_claimed(&t));
         assert!(folder.claims().unwrap().is_empty());
-        let err = folder.claim("kkkk", "b", Steal::Yes, "T").unwrap_err();
+        let err = folder
+            .claim("kkkk", "b", Steal::Yes, Blockers::Refuse, "T")
+            .unwrap_err();
         assert!(err.to_string().contains("only open tickets"), "{err}");
-        assert!(folder.release("kkkk").is_err());
-        assert!(folder.claim("kkkk", " ", Steal::No, "T").is_err());
+        assert!(folder.release("kkkk", "b", "T").is_err());
+        assert!(
+            folder
+                .claim("kkkk", " ", Steal::No, Blockers::Refuse, "T")
+                .is_err()
+        );
     }
 
     #[test]
@@ -2400,12 +2786,8 @@ mod tests {
         );
         // b noted recently, which keeps its claim alive.
         let now: jiff::Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
-        let recent = now
-            .to_zoned_datetime(jiff::tz::TimeZone::system())
-            .strftime("%Y-%m-%d %H:%M")
-            .to_string();
         folder
-            .note("llll", Some("b"), "Still going.", &recent)
+            .note("llll", "b", "Still going.", &stamp_of(now))
             .unwrap();
         let shown: Vec<String> = folder
             .problems_at(now)
@@ -2433,13 +2815,21 @@ mod tests {
                 .ends_with("b: Still going.")
         );
 
-        let err = folder.claim("kkkk", "c", Steal::No, "T").unwrap_err();
+        let err = folder
+            .claim("kkkk", "c", Steal::No, Blockers::Refuse, "T")
+            .unwrap_err();
         assert!(
             err.to_string().contains("claimed by a since 2026-12-01"),
             "{err}"
         );
         let taken = folder
-            .claim("kkkk", "c", Steal::Yes, "2026-12-04 12:00")
+            .claim(
+                "kkkk",
+                "c",
+                Steal::Yes,
+                Blockers::Refuse,
+                "2026-12-04 12:00",
+            )
             .unwrap();
         assert_eq!(taken.from.as_deref(), Some("a"));
         assert_eq!(taken.ticket.assignee.as_deref(), Some("c"));

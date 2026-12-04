@@ -1,14 +1,17 @@
 //! The shortest unique prefix of each ticket's name, and printing it as jj
 //! prints change IDs: that part bold magenta, the rest of the letters grey.
 //!
-//! The prefix is the shortest one `Folder::find` accepts, so it is worked
-//! out over every ticket in the folder, closed ones included.
+//! The prefix is the shortest one `Folder::find` accepts. As jj passes over
+//! hidden commits, an open ticket's prefix is worked out among the open
+//! tickets only, since `find` takes the one open ticket a prefix names; a
+//! closed ticket's is worked out among every ticket.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::Path;
 
+use crate::config::Config;
 use crate::folder::{Folder, Ticket};
 use crate::id;
 
@@ -24,15 +27,27 @@ impl Shorts {
     /// The shortest unique prefixes in a folder.
     pub fn of(folder: &Folder) -> anyhow::Result<Shorts> {
         let (tickets, _) = folder.scan()?;
-        Ok(Shorts::new(&folder.config.prefix, &tickets))
+        Ok(Shorts::new(&folder.config, &tickets))
     }
 
     /// The shortest unique prefixes among `tickets`, which should be every
-    /// ticket in the folder.
-    pub fn new(prefix: &str, tickets: &[Ticket]) -> Shorts {
+    /// ticket in the folder: an open ticket's among the open ones, a
+    /// closed ticket's among them all.
+    pub fn new(config: &Config, tickets: &[Ticket]) -> Shorts {
+        let prefix = &config.prefix;
         let ids: Vec<String> = tickets.iter().map(|t| t.id.to_ascii_lowercase()).collect();
         let parts: Vec<&str> = ids.iter().map(|i| id::suffix(prefix, i)).collect();
-        let lens = id::shortest_unique(&parts);
+        let open: Vec<bool> = tickets
+            .iter()
+            .map(|t| !config.is_closed(t.status.as_deref()))
+            .collect();
+        let lens = (0..parts.len()).map(|i| {
+            let others: Vec<&str> = (0..parts.len())
+                .filter(|&j| j != i && (open[j] || !open[i]))
+                .map(|j| parts[j])
+                .collect();
+            id::unique_len(parts[i], &others)
+        });
         Shorts {
             prefix: prefix.to_owned(),
             lens: ids.iter().cloned().zip(lens).collect(),
@@ -148,10 +163,29 @@ mod tests {
             .collect()
     }
 
+    fn dcv() -> Config {
+        Config::starter("DCV")
+    }
+
+    #[test]
+    fn closed_tickets_dont_lengthen_an_open_ones_prefix() {
+        let mut tickets = tickets(&["DCV-kqzv", "DCV-kqab", "DCV-kxyz", "DCV-lmno"]);
+        // DCV-kqab and DCV-lmno are done.
+        tickets[1].status = Some("done".into());
+        tickets[3].status = Some("done".into());
+        let shorts = Shorts::new(&dcv(), &tickets);
+        // Among open tickets, kq names DCV-kqzv alone.
+        assert_eq!(shorts.short("DCV-kqzv"), Some("kq"));
+        assert_eq!(shorts.short("DCV-kxyz"), Some("kx"));
+        // A closed ticket's prefix still sets it apart from every ticket.
+        assert_eq!(shorts.short("DCV-kqab"), Some("kqa"));
+        assert_eq!(shorts.short("DCV-lmno"), Some("l"));
+    }
+
     #[test]
     fn names_split_at_their_shortest_unique_prefix() {
         let shorts = Shorts::new(
-            "DCV",
+            &dcv(),
             &tickets(&["DCV-kqzv", "DCV-kqab", "DCV-lmno", "DCV-42"]),
         );
         assert_eq!(shorts.split("DCV-kqzv"), ("DCV-", "kqz", "v"));
@@ -165,13 +199,13 @@ mod tests {
 
     #[test]
     fn a_folder_of_one_ticket_uses_one_letter() {
-        let shorts = Shorts::new("DCV", &tickets(&["DCV-kqzv"]));
+        let shorts = Shorts::new(&dcv(), &tickets(&["DCV-kqzv"]));
         assert_eq!(shorts.short("DCV-kqzv"), Some("k"));
     }
 
     #[test]
     fn paint_colours_the_short_part_only_when_on() {
-        let shorts = Shorts::new("DCV", &tickets(&["DCV-kqzv", "DCV-42"]));
+        let shorts = Shorts::new(&dcv(), &tickets(&["DCV-kqzv", "DCV-42"]));
         assert_eq!(shorts.paint("DCV-kqzv", Color::Off), "DCV-kqzv");
         assert_eq!(
             shorts.paint("DCV-kqzv", Color::On),

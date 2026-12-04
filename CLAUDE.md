@@ -18,7 +18,9 @@ provisional; when one complicates a change, ask whether it's still wanted.
 - A ticket's name is its folder's prefix plus four letters of jj's alphabet,
   drawn at random and never changed except by `tk doctor --fix` for a
   duplicate. Older numbered names are read too.
-- Anything that changes the folder holds its lock (`.tk.lock`).
+- Anything that changes the folder holds its lock (an OS lock on
+  `.tk.lock`, which stays), and rewrites a note only through
+  `replace_note`, which renames a temporary file over it.
 - Every command is non-interactive and takes `--json` where it prints data.
   Exit codes: 0 fine, 1 problems found, 2 usage or other error.
 
