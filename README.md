@@ -28,8 +28,10 @@ tk list --parent DCV-kqzv       # its children; tk show lists them too
 tk block DCV-lmxt DCV-kqzv      # DCV-kqzv must close first; tk unblock undoes it
 tk ready                        # what to pick up: past draft, unclaimed, unblocked, no open children
 tk blocked                      # open tickets waiting on open blockers
-tk claim DCV-kqzv --as claude-2 # or TK_AS; fails if someone else holds it or a blocker is open
-tk release DCV-kqzv --as claude-2
+tk set DCV-kqzv assignee=claude-2  # offer it to claude-2, who takes it with tk claim
+tk ready --mine --as claude-2   # ready tickets plus those offered to claude-2
+tk claim DCV-kqzv --as claude-2 # or TK_AS; fails if someone else holds it, it's offered to someone else or a blocker is open
+tk release DCV-kqzv --as claude-2  # lets go of a claim, or withdraws an offer
 tk claims                       # who holds what, since when, last note
 tk doctor
 tk prime                        # a short summary for an agent's context
@@ -113,10 +115,23 @@ its status, clears `claimed` in the same write and keeps `assignee` as a
 record of who did it. `tk doctor` reports a closed ticket that still has
 `claimed`, and `tk doctor --fix` removes that line and nothing else.
 `tk claims` lists the claims with their last note, `tk list --mine` shows
-yours, and `a` in `tk ui` filters by assignee. `tk doctor` reports claims
+yours (held and offered), and `a` in `tk ui` filters by assignee. `tk doctor` reports claims
 with no claim or note for longer than `stale_claim` as probably abandoned;
 `tk claim --steal` takes one over and notes whom from. Nothing is released
 automatically.
+
+A ticket can be offered to an agent before anyone works on it: set
+`assignee` without `claimed`, with `tk set ID assignee=NAME`. Nobody holds
+an offered ticket, and its status stays as it was. `tk ready` leaves it out,
+so other workers don't take it, and `tk ready --mine --as NAME` lists what's
+ready and unassigned plus what's offered to NAME. `tk claim` by the offered
+agent takes it as usual; anyone else is refused with exit 3, naming who it's
+offered to, unless `--force` is given (`--steal` is for held tickets, not
+offers). `tk release` on an offer withdraws it, noting `Offer to claude-2
+withdrawn by dan.` `tk doctor` reports an offer whose note hasn't changed
+for longer than `stale_claim`, since setting `assignee` leaves no other
+record of when it was made. `w` in `tk ui` shows offers under their agent,
+marked `offered`.
 
 ```toml
 claimed_status = "doing"        # default: the first open status after new_status

@@ -1829,6 +1829,10 @@ fn draw_columns(
                     format!(" {}", status.unwrap_or("-")),
                     status_style(app, status),
                 ));
+                // An offer sits under its agent, but nobody holds it yet.
+                if app.folder.is_offered(t) {
+                    first.push(Span::raw(" offered").dark_gray().italic());
+                }
             } else if let Some(a) = &t.assignee {
                 first.push(Span::raw(format!(" @{a}")).cyan());
             }
@@ -3106,6 +3110,7 @@ mod tests {
                 "a",
                 crate::folder::Steal::No,
                 crate::folder::Blockers::Refuse,
+                crate::folder::Offers::Respect,
                 "T",
             )
             .unwrap();
@@ -4058,6 +4063,36 @@ mod tests {
         assert_eq!(title, "recently closed");
         assert_eq!(closed.len(), RECENTLY_CLOSED);
         assert_eq!(app.tickets[closed[0]].id, "DCV-llll");
+    }
+
+    #[test]
+    fn who_marks_an_offer_as_offered_rather_than_held() {
+        let (dir, mut app, _) = watched(Access::ReadOnly);
+        let note = |name: &str, front: &str| {
+            let id = name.split(' ').next().unwrap();
+            fs::write(
+                dir.path().join(format!("{name}.md")),
+                format!("---\nid: {id}\nkind: bug\n{front}---\n"),
+            )
+            .unwrap();
+        };
+        note(
+            "DCV-nnnn Held",
+            "status: doing\nassignee: agent-a\nclaimed: 2026-12-04T00:00:00Z\n",
+        );
+        note("DCV-oooo Offered", "status: todo\nassignee: agent-a\n");
+        app.reload().unwrap();
+        press(&mut app, "w");
+        assert_eq!(
+            board_ids(&app, &app.by_assignee())[0],
+            (
+                "@agent-a".into(),
+                vec!["DCV-oooo".into(), "DCV-nnnn".into()]
+            )
+        );
+        let s = screen(&mut app);
+        assert!(s.contains("oooo todo offered"), "{s}");
+        assert!(!s.contains("nnnn doing offered"), "{s}");
     }
 
     #[test]

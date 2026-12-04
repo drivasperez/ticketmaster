@@ -318,7 +318,8 @@ kryu claimed by claude-1: ~/notes/app/Tickets/APP-kryu Export a report as CSV.md
       <h2>AGENTS</h2>
       <p>
         <code>tk claim ID --as NAME</code> (or <code>TK_AS</code>) marks a ticket as being worked
-        on and fails, with exit code 3, if someone else holds it or it waits on an open blocker.
+        on and fails, with exit code 3, if someone else holds it, it's offered to someone else, or
+        it waits on an open blocker.
         Anyone may release anyone's claim, so work held by an agent that died can be picked up
         again, and <code>tk doctor</code> points out claims that have gone quiet.
       </p>
@@ -362,11 +363,14 @@ kryu claimed by claude-1: ~/notes/app/Tickets/APP-kryu Export a report as CSV.md
         <dt>tk block &lt;ticket&gt; &lt;blocker&gt;</dt>
         <dd>Record that the blocker must close first; <code>tk unblock</code> undoes it</dd>
 
+        <dt>tk set &lt;id&gt; assignee=&lt;name&gt;</dt>
+        <dd>Offer a ticket to an agent; <code>tk ready --mine</code> lists it for them and hides it from others</dd>
+
         <dt>tk claim &lt;id&gt;</dt>
         <dd>Claim a ticket to work on it</dd>
 
         <dt>tk release &lt;id&gt;</dt>
-        <dd>Let go of a claim, anyone's, noting who released it</dd>
+        <dd>Let go of a claim, anyone's, or withdraw an offer, noting who released it</dd>
 
         <dt>tk claims</dt>
         <dd>Who holds what, since when, and their last note</dd>

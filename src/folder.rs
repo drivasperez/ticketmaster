@@ -58,6 +58,13 @@ pub enum Blockers {
     Ignore,
 }
 
+/// Whether `claim` may take a ticket offered to another agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offers {
+    Respect,
+    Ignore,
+}
+
 /// Why `claim` turned a ticket down when another one should be picked
 /// instead: someone else holds it, or it waits on an open blocker. `tk`
 /// exits with `REFUSED_EXIT` for it, so an agent can tell it from a mistake.
@@ -234,6 +241,14 @@ pub enum Problem {
         /// When it was last touched: claimed or noted.
         since: String,
     },
+    /// An offer (an `assignee` without `claimed`) nobody has taken, with no
+    /// change to the note for longer than `stale_claim`.
+    StaleOffer {
+        path: PathBuf,
+        assignee: String,
+        /// When the note last changed.
+        since: String,
+    },
     /// A closed ticket that still has `claimed`, which closing it should
     /// have cleared. `tk doctor --fix` clears it.
     ClosedClaim {
@@ -306,6 +321,15 @@ impl std::fmt::Display for Problem {
             } => write!(
                 f,
                 "{}: claimed by {assignee} with nothing since {since}; probably abandoned (`tk release` or `tk claim --steal`)",
+                name(path)
+            ),
+            Problem::StaleOffer {
+                path,
+                assignee,
+                since,
+            } => write!(
+                f,
+                "{}: offered to {assignee} and not taken since {since} (`tk release` withdraws the offer)",
                 name(path)
             ),
             Problem::ClosedClaim { path, status } => write!(
@@ -936,6 +960,16 @@ impl Folder {
                 });
             }
         }
+        for t in tickets.iter().filter(|t| self.is_offered(t)) {
+            let since = offered_since(t);
+            if now.duration_since(since) > stale {
+                problems.push(Problem::StaleOffer {
+                    path: t.path.clone(),
+                    assignee: t.assignee.clone().unwrap_or_default(),
+                    since: since.round(jiff::Unit::Second)?.to_string(),
+                });
+            }
+        }
         for t in tickets.iter().filter(|t| self.is_closed_but_claimed(t)) {
             problems.push(Problem::ClosedClaim {
                 path: t.path.clone(),
@@ -1125,10 +1159,18 @@ impl Folder {
 
 /// Dependencies and claims: what can start, and who is on what.
 impl Folder {
-    /// Whether someone holds the ticket: it's open and has an assignee. A
-    /// closed ticket keeps its assignee as a record of who did it.
+    /// Whether someone holds the ticket: it's open and has an assignee and
+    /// `claimed`. A closed ticket keeps its assignee as a record of who did
+    /// it.
     pub fn is_claimed(&self, t: &Ticket) -> bool {
-        t.assignee.is_some() && !self.config.is_closed(t.status.as_deref())
+        t.assignee.is_some() && t.claimed.is_some() && !self.config.is_closed(t.status.as_deref())
+    }
+
+    /// Whether the ticket is offered to an agent: it's open and has an
+    /// assignee but no `claimed`. The agent takes it with `claim`; others
+    /// can't, and `ready` leaves it out for them.
+    pub fn is_offered(&self, t: &Ticket) -> bool {
+        t.assignee.is_some() && t.claimed.is_none() && !self.config.is_closed(t.status.as_deref())
     }
 
     /// The blockers of `t` that are still open, by name. A blocker that
@@ -1152,12 +1194,19 @@ impl Folder {
     /// status, its blockers are all closed, and it has no open children (a
     /// parent with open children is an umbrella, not work).
     pub fn is_ready(&self, t: &Ticket, all: &[Ticket]) -> bool {
+        self.is_ready_for(t, all, None)
+    }
+
+    /// Whether `me` can pick `t` up now: as `is_ready`, but a ticket offered
+    /// to `me` counts too.
+    pub fn is_ready_for(&self, t: &Ticket, all: &[Ticket], me: Option<&str>) -> bool {
         let c = &self.config;
+        let mine = me.is_some_and(|me| self.is_offered(t) && t.assignee.as_deref() == Some(me));
         let status = t.status.as_deref();
         let claimed = c.claimed_status();
         !c.is_closed(status)
             && c.status_rank(status) >= c.status_rank(Some(&c.new_status))
-            && t.assignee.is_none()
+            && (t.assignee.is_none() || mine)
             // A folder whose only open status is new_status claims into it.
             && (claimed == c.new_status || status != Some(claimed))
             && self.open_blockers(t, all).is_empty()
@@ -1170,10 +1219,16 @@ impl Folder {
     /// The tickets `is_ready` accepts, in list order: what an agent can
     /// pick up now.
     pub fn ready(&self) -> anyhow::Result<Vec<Ticket>> {
+        self.ready_for(None)
+    }
+
+    /// The tickets `is_ready_for` accepts for `me`, in list order: what's
+    /// unassigned and ready, and what's offered to `me`.
+    pub fn ready_for(&self, me: Option<&str>) -> anyhow::Result<Vec<Ticket>> {
         let all = self.list(Scope::All)?;
         Ok(all
             .iter()
-            .filter(|t| self.is_ready(t, &all))
+            .filter(|t| self.is_ready_for(t, &all, me))
             .cloned()
             .collect())
     }
@@ -1278,14 +1333,17 @@ impl Folder {
     /// Claims an open ticket for `name`: sets its status to the config's
     /// claimed status, `assignee` to `name` and `claimed` to now, all under
     /// the folder's lock. Fails if someone else holds it, unless stealing,
-    /// which records whom it was taken from in a note stamped `stamp`, and
-    /// fails if it waits on an open blocker, unless forced.
+    /// which records whom it was taken from in a note stamped `stamp`. Fails
+    /// if it's offered to someone else, unless `offers` is `Ignore`, and if
+    /// it waits on an open blocker, unless `blockers` is `Ignore`.
+    #[allow(clippy::too_many_arguments)]
     pub fn claim(
         &self,
         reference: &str,
         name: &str,
         steal: Steal,
         blockers: Blockers,
+        offers: Offers,
         stamp: &str,
     ) -> anyhow::Result<Claimed> {
         let name = signer(name, "say who is claiming it with --as NAME or TK_AS")?;
@@ -1298,8 +1356,19 @@ impl Folder {
                 ticket.status.as_deref().unwrap_or("closed")
             );
         }
+        if let Some(offered) = ticket.assignee.as_deref()
+            && offered != name
+            && self.is_offered(&ticket)
+            && offers == Offers::Respect
+        {
+            return Err(Refused(format!(
+                "{} is offered to {offered}; pick another with `tk ready`, or take it anyway with --force",
+                self.config.bare(&ticket.id)
+            ))
+            .into());
+        }
         let from = match &ticket.assignee {
-            Some(holder) if holder != name => match steal {
+            Some(holder) if holder != name && ticket.claimed.is_some() => match steal {
                 Steal::No => {
                     return Err(Refused(format!(
                         "{} is claimed by {holder}{}; pick another with `tk ready`, or take it with `tk claim --steal` if it was abandoned",
@@ -1367,16 +1436,17 @@ impl Folder {
         }
         text = note::remove_field(&text, "assignee");
         text = note::remove_field(&text, "claimed");
-        let since = ticket
-            .claimed
-            .as_deref()
-            .map(|c| format!(" since {c}"))
-            .unwrap_or_default();
-        let entry = note::note_entry(
-            stamp,
-            by,
-            &format!("Released by {by} (held by {holder}{since})."),
-        );
+        let what = if self.is_offered(&ticket) {
+            format!("Offer to {holder} withdrawn by {by}.")
+        } else {
+            let since = ticket
+                .claimed
+                .as_deref()
+                .map(|c| format!(" since {c}"))
+                .unwrap_or_default();
+            format!("Released by {by} (held by {holder}{since}).")
+        };
+        let entry = note::note_entry(stamp, by, &what);
         text = note::add_note(&text, &entry, &self.footer_heading());
         replace_note(&ticket.path, &text)?;
         Ok(Released {
@@ -1424,6 +1494,14 @@ fn last_touched(t: &Ticket) -> anyhow::Result<jiff::Timestamp> {
         .max()
         .or_else(|| modified(&t.path).and_then(|m| jiff::Timestamp::try_from(m).ok()))
         .unwrap_or_else(jiff::Timestamp::now))
+}
+
+/// When an offer was made, as near as the notes tell: when its note last
+/// changed, since setting `assignee` leaves no other record.
+fn offered_since(t: &Ticket) -> jiff::Timestamp {
+    modified(&t.path)
+        .and_then(|m| jiff::Timestamp::try_from(m).ok())
+        .unwrap_or_else(jiff::Timestamp::now)
 }
 
 /// The name `--as` or `TK_AS` gave, trimmed, for signing a note or a claim.
@@ -2780,7 +2858,14 @@ mod tests {
             .create(&new("Job", "bug"), &mut draws(&["kkkk"]))
             .unwrap();
         folder
-            .claim("kkkk", "a", Steal::No, Blockers::Refuse, "T")
+            .claim(
+                "kkkk",
+                "a",
+                Steal::No,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
             .unwrap();
         let before = fs::read_to_string(&t.path).unwrap();
         for author in ["a\nb", "a\rb", "a\r\n## Heading"] {
@@ -2789,7 +2874,14 @@ mod tests {
             let err = folder.release("kkkk", author, "T").unwrap_err();
             assert!(err.to_string().contains("line break"), "{err}");
             let err = folder
-                .claim("kkkk", author, Steal::Yes, Blockers::Refuse, "T")
+                .claim(
+                    "kkkk",
+                    author,
+                    Steal::Yes,
+                    Blockers::Refuse,
+                    Offers::Respect,
+                    "T",
+                )
                 .unwrap_err();
             assert!(err.to_string().contains("line break"), "{err}");
             assert_eq!(fs::read_to_string(&t.path).unwrap(), before);
@@ -2980,6 +3072,7 @@ mod tests {
                         &format!("agent-{i}"),
                         Steal::No,
                         Blockers::Refuse,
+                        Offers::Respect,
                         "T",
                     )
                 })
@@ -3001,7 +3094,14 @@ mod tests {
         // Claiming again as the holder is fine.
         assert!(
             folder
-                .claim("kkkk", &winner, Steal::No, Blockers::Refuse, "T")
+                .claim(
+                    "kkkk",
+                    &winner,
+                    Steal::No,
+                    Blockers::Refuse,
+                    Offers::Respect,
+                    "T"
+                )
                 .is_ok()
         );
     }
@@ -3014,7 +3114,14 @@ mod tests {
             .unwrap();
         let before = fs::read_to_string(&t.path).unwrap();
         folder
-            .claim("kkkk", "a", Steal::No, Blockers::Refuse, "T")
+            .claim(
+                "kkkk",
+                "a",
+                Steal::No,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
             .unwrap();
         assert!(folder.ready().unwrap().is_empty());
         assert_eq!(folder.claims().unwrap().len(), 1);
@@ -3038,7 +3145,14 @@ mod tests {
         assert_eq!(names(&folder.ready().unwrap()), ["DCV-kkkk"]);
         assert_eq!(
             folder
-                .claim("kkkk", "b", Steal::No, Blockers::Refuse, "T")
+                .claim(
+                    "kkkk",
+                    "b",
+                    Steal::No,
+                    Blockers::Refuse,
+                    Offers::Respect,
+                    "T"
+                )
                 .unwrap()
                 .ticket
                 .assignee
@@ -3059,7 +3173,14 @@ mod tests {
         assert_eq!(fs::read_to_string(&t.path).unwrap(), before);
         // Releasing needs a name too.
         folder
-            .claim("kkkk", "a", Steal::No, Blockers::Refuse, "T")
+            .claim(
+                "kkkk",
+                "a",
+                Steal::No,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
             .unwrap();
         assert!(folder.release("kkkk", " ", "T").is_err());
     }
@@ -3099,7 +3220,14 @@ mod tests {
         let path = folder.find("llll").unwrap().path;
         let before = fs::read_to_string(&path).unwrap();
         let err = folder
-            .claim("llll", "a", Steal::No, Blockers::Refuse, "T")
+            .claim(
+                "llll",
+                "a",
+                Steal::No,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
             .unwrap_err()
             .to_string();
         // It names the open blocker only.
@@ -3107,7 +3235,14 @@ mod tests {
         assert!(!err.contains("DCV-mmmm"), "{err}");
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
         let c = folder
-            .claim("llll", "a", Steal::No, Blockers::Ignore, "T")
+            .claim(
+                "llll",
+                "a",
+                Steal::No,
+                Blockers::Ignore,
+                Offers::Respect,
+                "T",
+            )
             .unwrap();
         assert_eq!(c.ticket.assignee.as_deref(), Some("a"));
         // Once the blocker closes, no force is needed.
@@ -3117,7 +3252,14 @@ mod tests {
         folder.release("llll", "a", "T").unwrap();
         assert!(
             folder
-                .claim("llll", "b", Steal::No, Blockers::Refuse, "T")
+                .claim(
+                    "llll",
+                    "b",
+                    Steal::No,
+                    Blockers::Refuse,
+                    Offers::Respect,
+                    "T"
+                )
                 .is_ok()
         );
     }
@@ -3162,7 +3304,14 @@ mod tests {
         ticket(&folder, "DCV-kkkk Job", "todo", "");
         assert_eq!(names(&folder.ready().unwrap()), ["DCV-kkkk"]);
         folder
-            .claim("kkkk", "a", Steal::No, Blockers::Refuse, "T")
+            .claim(
+                "kkkk",
+                "a",
+                Steal::No,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
             .unwrap();
         assert!(folder.ready().unwrap().is_empty());
     }
@@ -3272,7 +3421,14 @@ mod tests {
             .create(&new("Job", "bug"), &mut draws(&["kkkk"]))
             .unwrap();
         folder
-            .claim("kkkk", "a", Steal::No, Blockers::Refuse, "T")
+            .claim(
+                "kkkk",
+                "a",
+                Steal::No,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
             .unwrap();
         folder
             .set("kkkk", &[("status".into(), "done".into())])
@@ -3282,13 +3438,27 @@ mod tests {
         assert!(!folder.is_claimed(&t));
         assert!(folder.claims().unwrap().is_empty());
         let err = folder
-            .claim("kkkk", "b", Steal::Yes, Blockers::Refuse, "T")
+            .claim(
+                "kkkk",
+                "b",
+                Steal::Yes,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
             .unwrap_err();
         assert!(err.to_string().contains("only open tickets"), "{err}");
         assert!(folder.release("kkkk", "b", "T").is_err());
         assert!(
             folder
-                .claim("kkkk", " ", Steal::No, Blockers::Refuse, "T")
+                .claim(
+                    "kkkk",
+                    " ",
+                    Steal::No,
+                    Blockers::Refuse,
+                    Offers::Respect,
+                    "T"
+                )
                 .is_err()
         );
     }
@@ -3340,7 +3510,14 @@ mod tests {
         );
 
         let err = folder
-            .claim("kkkk", "c", Steal::No, Blockers::Refuse, "T")
+            .claim(
+                "kkkk",
+                "c",
+                Steal::No,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
             .unwrap_err();
         assert!(
             err.to_string().contains("claimed by a since 2026-12-01"),
@@ -3352,6 +3529,7 @@ mod tests {
                 "c",
                 Steal::Yes,
                 Blockers::Refuse,
+                Offers::Respect,
                 "2026-12-04 12:00",
             )
             .unwrap();
@@ -3422,7 +3600,14 @@ mod tests {
         assert!(folder.fix(&mut draws(&[])).unwrap().renamed.is_empty());
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
         folder
-            .claim("kkkk", "agent", Steal::No, Blockers::Refuse, "T")
+            .claim(
+                "kkkk",
+                "agent",
+                Steal::No,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
             .unwrap();
         folder.note("kkkk", "agent", "Started.", "T").unwrap();
         let after = fs::read_to_string(&path).unwrap();
@@ -3496,6 +3681,139 @@ mod tests {
     }
 
     #[test]
+    fn an_offer_is_hidden_from_others_ready_and_listed_in_mine() {
+        let (_d, folder) = folder();
+        ticket(&folder, "DCV-kkkk Free", "todo", "");
+        ticket(&folder, "DCV-llll Offered", "todo", "assignee: w2\n");
+        ticket(&folder, "DCV-mmmm For another", "todo", "assignee: w3\n");
+        // Held, not offered: nobody's ready lists it.
+        ticket(
+            &folder,
+            "DCV-nnnn Held",
+            "todo",
+            "assignee: w2\nclaimed: 2026-12-04T00:00:00Z\n",
+        );
+        assert_eq!(names(&folder.ready().unwrap()), ["DCV-kkkk"]);
+        assert_eq!(names(&folder.ready_for(Some("w1")).unwrap()), ["DCV-kkkk"]);
+        assert_eq!(
+            names(&folder.ready_for(Some("w2")).unwrap()),
+            ["DCV-kkkk", "DCV-llll"]
+        );
+        let t = folder.find("llll").unwrap();
+        assert!(folder.is_offered(&t) && !folder.is_claimed(&t));
+        let claims = folder.claims().unwrap();
+        let held: Vec<&str> = claims.iter().map(|c| c.ticket.id.as_str()).collect();
+        assert_eq!(held, ["DCV-nnnn"]);
+    }
+
+    #[test]
+    fn only_the_offered_agent_claims_an_offer_without_force() {
+        let (_d, folder) = folder();
+        ticket(&folder, "DCV-kkkk Offered", "todo", "assignee: w2\n");
+        let err = folder
+            .claim(
+                "kkkk",
+                "w1",
+                Steal::No,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
+            .unwrap_err();
+        assert!(err.downcast_ref::<Refused>().is_some(), "{err}");
+        assert!(err.to_string().contains("offered to w2"), "{err}");
+        // --steal is for a held ticket; an offer needs --force.
+        assert!(
+            folder
+                .claim(
+                    "kkkk",
+                    "w1",
+                    Steal::Yes,
+                    Blockers::Refuse,
+                    Offers::Respect,
+                    "T"
+                )
+                .is_err()
+        );
+        let c = folder
+            .claim(
+                "kkkk",
+                "w2",
+                Steal::No,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
+            .unwrap();
+        assert_eq!(c.ticket.assignee.as_deref(), Some("w2"));
+        assert!(c.ticket.claimed.is_some() && c.from.is_none());
+        assert!(folder.is_claimed(&c.ticket));
+        // Forced, another agent takes an offer.
+        ticket(&folder, "DCV-llll Offered too", "todo", "assignee: w2\n");
+        let c = folder
+            .claim(
+                "llll",
+                "w1",
+                Steal::No,
+                Blockers::Ignore,
+                Offers::Ignore,
+                "T",
+            )
+            .unwrap();
+        assert_eq!(c.ticket.assignee.as_deref(), Some("w1"));
+    }
+
+    #[test]
+    fn release_withdraws_an_offer() {
+        let (_d, folder) = folder();
+        ticket(&folder, "DCV-kkkk Offered", "todo", "assignee: w2\n");
+        let r = folder
+            .release("kkkk", "triage", "2026-12-04 15:00Z")
+            .unwrap();
+        assert_eq!(r.from, "w2");
+        assert_eq!(r.ticket.assignee, None);
+        assert_eq!(r.ticket.status.as_deref(), Some("todo"));
+        let text = fs::read_to_string(&r.ticket.path).unwrap();
+        assert!(
+            text.contains("2026-12-04 15:00Z triage: Offer to w2 withdrawn by triage."),
+            "{text}"
+        );
+        assert_eq!(names(&folder.ready().unwrap()), ["DCV-kkkk"]);
+    }
+
+    #[test]
+    fn doctor_reports_an_offer_nobody_took() {
+        let (_d, folder) = folder();
+        ticket(&folder, "DCV-kkkk Offered", "todo", "assignee: w2\n");
+        assert!(folder.problems().unwrap().is_empty());
+        let later = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(48);
+        let shown: Vec<String> = folder
+            .problems_at(later)
+            .unwrap()
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(
+            shown[0].starts_with("DCV-kkkk Offered.md: offered to w2 and not taken since "),
+            "{shown:?}"
+        );
+        assert!(shown[0].ends_with("(`tk release` withdraws the offer)"));
+        // Once claimed, it's a claim, judged as claims are.
+        folder
+            .claim(
+                "kkkk",
+                "w2",
+                Steal::No,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
+            .unwrap();
+        assert!(folder.problems().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_refused_claim_is_its_own_error() {
         let (_d, folder) = folder();
         folder
@@ -3506,19 +3824,47 @@ mod tests {
             .unwrap();
         folder.block("llll", "kkkk").unwrap();
         folder
-            .claim("kkkk", "a", Steal::No, Blockers::Refuse, "T")
+            .claim(
+                "kkkk",
+                "a",
+                Steal::No,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
             .unwrap();
         let held = folder
-            .claim("kkkk", "b", Steal::No, Blockers::Refuse, "T")
+            .claim(
+                "kkkk",
+                "b",
+                Steal::No,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
             .unwrap_err();
         assert!(held.downcast_ref::<Refused>().is_some(), "{held}");
         let waits = folder
-            .claim("llll", "b", Steal::No, Blockers::Refuse, "T")
+            .claim(
+                "llll",
+                "b",
+                Steal::No,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
             .unwrap_err();
         assert!(waits.downcast_ref::<Refused>().is_some(), "{waits}");
         // Other failures are ordinary errors.
         let missing = folder
-            .claim("zzzz", "b", Steal::No, Blockers::Refuse, "T")
+            .claim(
+                "zzzz",
+                "b",
+                Steal::No,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
             .unwrap_err();
         assert!(missing.downcast_ref::<Refused>().is_none());
     }

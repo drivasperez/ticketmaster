@@ -28,7 +28,9 @@ tk claims                       # who holds which open ticket, since when, and t
 tk claim DCV-kqzv --as claude-2 # take it before starting (or TK_AS); fails if someone else holds
                                 # it or it waits on an open blocker (--force claims it anyway)
 tk release DCV-kqzv --as claude-2  # let go of one you stop working on; doing goes back to new
-tk list --mine --as claude-2    # the tickets assigned to you
+tk set DCV-kqzv assignee=claude-2  # offer a ticket to claude-2 without claiming it for them
+tk ready --mine --as claude-2   # ready tickets plus those offered to you
+tk list --mine --as claude-2    # the tickets assigned to you, held or offered
 tk block DCV-lmxt DCV-kqzv      # DCV-kqzv must close before DCV-lmxt can start
 tk unblock DCV-lmxt DCV-kqzv
 tk blocked                      # open tickets waiting on an open blocker, and what they wait on
@@ -94,6 +96,14 @@ unless the user asks. Release a ticket you stop working on without
 finishing; when you finish, set its status to done, which clears `claimed`
 and leaves the assignee as the record of who did it. `tk release` notes who
 released the ticket and who held it, and fails on a ticket nobody holds.
+
+A ticket may be offered to you: its `assignee` is your name but it has no
+`claimed`. `tk ready --mine` lists offers to you beside the unassigned
+ready tickets; take one with `tk claim` as usual. A ticket offered to
+someone else is left out of your `tk ready`, and claiming it is refused
+with exit code 3; pick another. To offer a ticket, as a triage agent does,
+set `assignee` with `tk set ID assignee=NAME`, and withdraw the offer with
+`tk release`. `tk doctor` reports an offer nobody took within `stale_claim`.
 
 `tk doctor` reports a claim with no note for longer than `stale_claim` (24
 hours by default) as probably abandoned. Don't take one over unless the user

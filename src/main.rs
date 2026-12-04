@@ -7,8 +7,8 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 use ticketmaster::config::{self, Config, Folders};
 use ticketmaster::folder::{
-    Blockers, Claim, Fix, Folder, NOTE_AUTHOR, NewTicket, REFUSED_EXIT, Refused, Scope, Steal,
-    Template, Ticket,
+    Blockers, Claim, Fix, Folder, NOTE_AUTHOR, NewTicket, Offers, REFUSED_EXIT, Refused, Scope,
+    Steal, Template, Ticket,
 };
 use ticketmaster::id;
 use ticketmaster::short::{Color, Shorts};
@@ -149,6 +149,12 @@ enum Command {
     Skill,
     /// Open tickets to pick up: past draft, unclaimed, unblocked, with no open children
     Ready {
+        /// Also list what's offered to --as (or TK_AS)
+        #[arg(long)]
+        mine: bool,
+        /// Who you are, for --mine
+        #[arg(long = "as", env = "TK_AS")]
+        author: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -162,7 +168,7 @@ enum Command {
     /// Take BLOCKER off TICKET's blockers
     Unblock { ticket: String, blocker: String },
     /// Claim a ticket to work on it; fails with exit code 3 if someone else
-    /// holds it or it waits on an open blocker
+    /// holds it, it's offered to someone else, or it waits on an open blocker
     Claim {
         ticket: String,
         /// Who is claiming it, such as claude-2
@@ -171,12 +177,13 @@ enum Command {
         /// Take it from whoever holds it, noting whom it was taken from
         #[arg(long)]
         steal: bool,
-        /// Claim it even though it waits on an open blocker
+        /// Claim it even though it waits on an open blocker or is offered to
+        /// someone else
         #[arg(long)]
         force: bool,
     },
-    /// Let go of a claim, anyone's, noting who released it; a claimed
-    /// status goes back to new_status
+    /// Let go of a claim or withdraw an offer, anyone's, noting who released
+    /// it; a claimed status goes back to new_status
     Release {
         ticket: String,
         /// Who is releasing it, such as claude-2
@@ -274,11 +281,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             json,
         } => {
             let folder = open()?;
-            let me = match (mine, author) {
-                (false, _) => None,
-                (true, Some(a)) if !a.trim().is_empty() => Some(a.trim().to_owned()),
-                (true, _) => bail!("--mine needs --as NAME or TK_AS"),
-            };
+            let me = me(mine, author)?;
             for p in &priority {
                 folder.config.check_priority(p)?;
             }
@@ -486,9 +489,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 return Ok(ExitCode::from(1));
             }
         }
-        Command::Ready { json } => {
+        Command::Ready { mine, author, json } => {
             let folder = open()?;
-            let tickets = folder.ready()?;
+            let me = me(mine, author)?;
+            let tickets = folder.ready_for(me.as_deref())?;
             let shorts = Shorts::of(&folder)?;
             if json {
                 let tickets = tickets
@@ -554,16 +558,17 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 bail!("say who is claiming it with --as NAME or TK_AS");
             };
             let steal = if steal { Steal::Yes } else { Steal::No };
-            let blockers = if force {
-                Blockers::Ignore
+            let (blockers, offers) = if force {
+                (Blockers::Ignore, Offers::Ignore)
             } else {
-                Blockers::Refuse
+                (Blockers::Refuse, Offers::Respect)
             };
             let c = folder.claim(
                 &ticket,
                 &author,
                 steal,
                 blockers,
+                offers,
                 &ticketmaster::folder::note_stamp(),
             )?;
             let from = c
@@ -611,6 +616,16 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Who `--mine` means: `--as` or TK_AS, trimmed, or nobody without
+/// `--mine`.
+fn me(mine: bool, author: Option<String>) -> anyhow::Result<Option<String>> {
+    match (mine, author) {
+        (false, _) => Ok(None),
+        (true, Some(a)) if !a.trim().is_empty() => Ok(Some(a.trim().to_owned())),
+        (true, _) => bail!("--mine needs --as NAME or TK_AS"),
+    }
 }
 
 /// What `tk prime` prints: the folder's summary, or nothing when there's no
