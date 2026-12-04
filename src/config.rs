@@ -268,11 +268,32 @@ impl Folders {
 
     /// The folder for `dir`: the entry for the deepest directory containing it.
     pub fn lookup(&self, dir: &Path) -> Option<&Path> {
+        self.entry(dir).map(|f| f.dir.as_path())
+    }
+
+    fn entry(&self, dir: &Path) -> Option<&FolderFor> {
         self.folders
             .iter()
             .filter(|f| dir.starts_with(&f.for_dir))
             .max_by_key(|f| f.for_dir.components().count())
-            .map(|f| f.dir.as_path())
+    }
+
+    /// The folder for `dir`, as `lookup` finds it, but in a secondary jj
+    /// workspace, one with no entry of its own is served as the same place
+    /// in the repository's main workspace is, so one `tk use` serves every
+    /// workspace of a repository.
+    pub fn lookup_repo(&self, dir: &Path) -> Option<&Path> {
+        if let Some(workspace) = repo_root(dir)
+            && let Some(main) = main_workspace(&workspace)
+            && !self
+                .entry(dir)
+                .is_some_and(|f| f.for_dir.starts_with(&workspace))
+            && let Ok(inside) = dir.strip_prefix(&workspace)
+            && let Some(found) = self.lookup(&main.join(inside))
+        {
+            return Some(found);
+        }
+        self.lookup(dir)
     }
 
     /// Records that `dir` is served by `folder`, replacing any entry for it.
@@ -294,7 +315,7 @@ pub fn find_folder(given: Option<&Path>, cwd: &Path, folders: &Folders) -> anyho
     if let Some(dir) = cwd.ancestors().find(|d| d.join(FILE).is_file()) {
         return Ok(dir.to_owned());
     }
-    if let Some(dir) = folders.lookup(cwd) {
+    if let Some(dir) = folders.lookup_repo(cwd) {
         return Ok(dir.to_owned());
     }
     bail!(
@@ -308,6 +329,36 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     dir.ancestors()
         .find(|d| d.join(".jj").exists() || d.join(".git").exists())
         .map(Path::to_owned)
+}
+
+/// The root of a repository's main workspace, when `root` is the root of
+/// one of its secondary jj workspaces (as `jj workspace add` makes): there
+/// `.jj/repo` is a file naming the main workspace's `.jj/repo` directory,
+/// as an absolute path or one relative to the `.jj` directory. `None` for
+/// a main workspace, a git repository or anything unreadable.
+pub fn main_workspace(root: &Path) -> Option<PathBuf> {
+    let jj = root.join(".jj");
+    let pointer = jj.join("repo");
+    if !pointer.is_file() {
+        return None;
+    }
+    let target = std::fs::read_to_string(&pointer).ok()?;
+    let repo = std::fs::canonicalize(jj.join(target.trim())).ok()?;
+    if !repo.ends_with(".jj/repo") {
+        return None;
+    }
+    repo.parent()?.parent().map(Path::to_owned)
+}
+
+/// What `tk use` records a folder against for `dir`: the root of its
+/// repository, or of the repository's main workspace when `dir` is in a
+/// secondary jj workspace, so every workspace shares it; or `dir` itself
+/// outside a repository.
+pub fn use_root(dir: &Path) -> PathBuf {
+    match repo_root(dir) {
+        Some(root) => main_workspace(&root).unwrap_or(root),
+        None => dir.to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -465,5 +516,59 @@ mod tests {
         let mut folders = Folders::default();
         folders.set(root.path().join("repo"), tickets.clone());
         assert_eq!(find_folder(None, &repo, &folders).unwrap(), tickets);
+    }
+
+    /// A jj repository at `main` and a secondary workspace of it at `other`,
+    /// whose `.jj/repo` names the main one's by `pointer`.
+    fn workspaces(main: &Path, other: &Path, pointer: &str) {
+        std::fs::create_dir_all(main.join(".jj/repo")).unwrap();
+        std::fs::create_dir_all(main.join("src")).unwrap();
+        std::fs::create_dir_all(other.join(".jj")).unwrap();
+        std::fs::create_dir_all(other.join("src")).unwrap();
+        std::fs::write(other.join(".jj/repo"), pointer).unwrap();
+    }
+
+    #[test]
+    fn a_secondary_jj_workspace_uses_its_main_workspaces_folder() {
+        // Regression (TM-zlqr): a workspace made by `jj workspace add` has
+        // its own .jj, so it was a different key from the main checkout
+        // and found no folder.
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let tickets = root.join("tickets");
+        let main = root.join("dcv");
+        // As dwm lays them out, with jj's relative pointer, and with the
+        // absolute one older workspaces have.
+        let relative = root.join("dcv.dwm/worktrees/agents-3");
+        workspaces(&main, &relative, "../../../../dcv/.jj/repo");
+        let absolute = root.join("elsewhere/ws");
+        workspaces(
+            &main,
+            &absolute,
+            &format!("{}\n", main.join(".jj/repo").display()),
+        );
+        assert_eq!(main_workspace(&relative), Some(main.clone()));
+        assert_eq!(main_workspace(&absolute), Some(main.clone()));
+        assert_eq!(main_workspace(&main), None);
+
+        let mut folders = Folders::default();
+        folders.set(use_root(&main.join("src")), tickets.clone());
+        for ws in [&relative, &absolute] {
+            assert_eq!(find_folder(None, ws, &folders).unwrap(), tickets);
+            assert_eq!(
+                find_folder(None, &ws.join("src"), &folders).unwrap(),
+                tickets
+            );
+        }
+        // `tk use` in a workspace records against the main one.
+        assert_eq!(use_root(&relative.join("src")), main);
+        // A workspace's own entry still wins.
+        let own = root.join("own");
+        folders.set(absolute.clone(), own.clone());
+        assert_eq!(
+            find_folder(None, &absolute.join("src"), &folders).unwrap(),
+            own
+        );
+        assert_eq!(find_folder(None, &relative, &folders).unwrap(), tickets);
     }
 }
