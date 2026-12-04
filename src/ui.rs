@@ -140,9 +140,12 @@ pub struct App {
     tickets: Vec<Ticket>,
     /// Each ticket's whole note, lowercased, for search.
     texts: Vec<String>,
-    /// Indexes into `tickets` that pass the filters, in order, with each
-    /// child right after its parent (or its parent's last child).
+    /// Indexes into `tickets` that pass the filters, and their parents for
+    /// context, in order, with each child right after its parent (or its
+    /// parent's last child).
     shown: Vec<usize>,
+    /// Whether each of `shown` passes the filters or is there for context.
+    rows: Vec<Row>,
     /// How deep each of `shown` sits under parents that are shown.
     depth: Vec<usize>,
     /// How many children each of `shown` has among the shown or folded.
@@ -201,6 +204,16 @@ pub struct App {
     back: Vec<(String, Filters)>,
 }
 
+/// Why a ticket is in the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    /// It passes the filters.
+    Matched,
+    /// It doesn't, but a ticket under it does, so it's shown dimmed above
+    /// that one, and left out of the count.
+    Context,
+}
+
 /// The list's filters and search, kept with a ticket a link was followed
 /// from so going back puts them back too.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +244,7 @@ impl App {
             tickets: vec![],
             texts: vec![],
             shown: vec![],
+            rows: vec![],
             depth: vec![],
             kids: vec![],
             folded: vec![],
@@ -387,9 +401,7 @@ impl App {
     }
 
     fn refilter(&mut self, keep: Option<&str>) {
-        let matched: Vec<usize> = (0..self.tickets.len())
-            .filter(|&i| self.matches(i))
-            .collect();
+        let rows = self.rows();
         // A ticket to keep selected is never folded away: its parents open.
         if let Some(id) = keep {
             let mut up = self
@@ -408,20 +420,70 @@ impl App {
                 steps += 1;
             }
         }
-        let tree = nest(&self.tickets, &matched, &self.folded);
+        let listed: Vec<usize> = (0..self.tickets.len())
+            .filter(|&i| rows[i].is_some())
+            .collect();
+        let tree = nest(&self.tickets, &listed, &self.folded);
         self.shown = tree.iter().map(|r| r.0).collect();
+        self.rows = tree
+            .iter()
+            .map(|r| rows[r.0].unwrap_or(Row::Matched))
+            .collect();
         self.depth = tree.iter().map(|r| r.1).collect();
         self.kids = tree.iter().map(|r| r.2).collect();
         let at = keep
             .and_then(|id| self.shown.iter().position(|&i| self.tickets[i].id == id))
             .or_else(|| {
-                self.list
-                    .selected()
-                    .map(|s| s.min(self.shown.len().saturating_sub(1)))
+                // Without a ticket to keep, the selection stays put, on the
+                // nearest ticket that passes the filters rather than one
+                // there for context.
+                let at = self.list.selected().unwrap_or(0);
+                let at = at.min(self.shown.len().saturating_sub(1));
+                (at..self.shown.len())
+                    .chain((0..at).rev())
+                    .find(|&r| self.rows[r] == Row::Matched)
+                    .or(Some(at))
             })
-            .or(Some(0))
             .filter(|_| !self.shown.is_empty());
         self.select(at);
+    }
+
+    /// Why each ticket, beside `tickets`, is in the list, if it is: those
+    /// that pass the filters, and above them, up to the root, the parents
+    /// that don't, for context.
+    fn rows(&self) -> Vec<Option<Row>> {
+        let mut rows: Vec<Option<Row>> = (0..self.tickets.len())
+            .map(|i| self.matches(i).then_some(Row::Matched))
+            .collect();
+        for i in 0..self.tickets.len() {
+            if rows[i] != Some(Row::Matched) {
+                continue;
+            }
+            // A parent already in the list has had its own parents added,
+            // or will have; stopping there also ends a loop of parents.
+            let mut up = self.parent_of(i);
+            while let Some(p) = up.filter(|&p| rows[p].is_none()) {
+                rows[p] = Some(Row::Context);
+                up = self.parent_of(p);
+            }
+        }
+        rows
+    }
+
+    /// The ticket's parent, as an index into `tickets`, if it's here.
+    fn parent_of(&self, i: usize) -> Option<usize> {
+        let p = self.tickets[i].parent.as_ref()?;
+        self.tickets
+            .iter()
+            .position(|t| t.id.eq_ignore_ascii_case(p))
+            .filter(|&j| j != i)
+    }
+
+    /// Whether the list holds the ticket named `id`, matched or for
+    /// context, folded away or not.
+    fn listed(&self, id: &str) -> bool {
+        let rows = self.rows();
+        (0..self.tickets.len()).any(|i| self.tickets[i].id == id && rows[i].is_some())
     }
 
     fn select(&mut self, at: Option<usize>) {
@@ -569,7 +631,7 @@ impl App {
     /// stay as they are either way; gives what the bar should add when they
     /// hide the ticket.
     fn keep_view_for(&mut self, id: &str) -> &'static str {
-        if self.passes(id) {
+        if self.listed(id) {
             self.refilter(Some(id));
             ""
         } else {
@@ -597,10 +659,6 @@ impl App {
         self.kind = None;
         self.assignee = None;
         self.query.clear();
-    }
-
-    fn passes(&self, id: &str) -> bool {
-        (0..self.tickets.len()).any(|i| self.tickets[i].id == id && self.matches(i))
     }
 
     /// Whether a ticket gets through the status, kind and search filters.
@@ -940,8 +998,9 @@ impl App {
     }
 
     /// Selects the ticket named `id`, clearing the filters if they hide it.
+    /// One the list holds for context is selected as it is.
     fn show(&mut self, id: &str) {
-        if !self.passes(id) {
+        if !self.listed(id) {
             let closed = self
                 .tickets
                 .iter()
@@ -1030,7 +1089,16 @@ impl App {
                     KeyCode::Up => self.step(-1),
                     _ => return Ok(Action::None),
                 }
-                let keep = self.selected().map(|t| t.id.clone());
+                // As the search changes, the selection stays on a ticket it
+                // still matches, not one left only as context; ↑ and ↓ may
+                // move onto context.
+                let moved = matches!(key.code, KeyCode::Up | KeyCode::Down);
+                let keep = self
+                    .list
+                    .selected()
+                    .and_then(|r| self.shown.get(r))
+                    .filter(|&&i| moved || self.matches(i))
+                    .map(|&i| self.tickets[i].id.clone());
                 self.refilter(keep.as_deref());
                 return Ok(Action::None);
             }
@@ -1218,9 +1286,10 @@ impl App {
     }
 }
 
-/// The `matched` tickets (indexes into `tickets`, in list order) arranged
-/// as a tree: each child follows its parent, when the parent is matched
-/// too, and the children of `folded` parents are left out. Gives each row's
+/// The `matched` tickets (indexes into `tickets`, in list order, with any
+/// parents shown for context) arranged as a tree: each child follows its
+/// parent, when the parent is listed too, and the children of `folded`
+/// parents are left out. Gives each row's
 /// index, depth, and how many children it has, folded or not.
 fn nest(tickets: &[Ticket], matched: &[usize], folded: &[String]) -> Vec<(usize, usize, usize)> {
     let parent_of = |i: usize| -> Option<usize> {
@@ -1674,6 +1743,12 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, widths: &RowWidths, r
                 mark,
                 Span::raw(who).cyan(),
             ]);
+            // A parent there for context, not matched, is dimmed throughout.
+            if app.rows[row] == Row::Context {
+                for span in &mut spans {
+                    span.style = span.style.fg(Color::DarkGray);
+                }
+            }
             ListItem::new(Line::from(spans))
         })
         .collect();
@@ -1703,7 +1778,7 @@ fn list_title(app: &App) -> String {
     format!(
         " {} · {} of {}{} ",
         filters.join(" · "),
-        app.shown.len(),
+        app.rows.iter().filter(|&&r| r == Row::Matched).count(),
         app.tickets.len(),
         since(app)
     )
@@ -2128,32 +2203,32 @@ impl App {
                 ),
             ],
         ];
-        // What it waits on, each blocker a link, with its status.
-        if !t.blocked_by.is_empty() {
-            let mut pieces = vec![Piece::new("Blocked by ", gray)];
-            for (n, b) in t.blocked_by.iter().enumerate() {
+        // Its family and what it waits on, each ticket a link, with its
+        // status.
+        let parts: Vec<String> = self
+            .tickets
+            .iter()
+            .filter(|c| {
+                c.parent
+                    .as_ref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&t.id))
+            })
+            .map(|c| c.id.clone())
+            .collect();
+        for (label, ids) in [
+            ("Part of ", t.parent.iter().cloned().collect::<Vec<_>>()),
+            ("Parts ", parts),
+            ("Blocked by ", t.blocked_by.clone()),
+        ] {
+            if ids.is_empty() {
+                continue;
+            }
+            let mut pieces = vec![Piece::new(label, gray)];
+            for (n, id) in ids.iter().enumerate() {
                 if n > 0 {
                     pieces.push(Piece::new(", ", gray));
                 }
-                let status = self
-                    .tickets
-                    .iter()
-                    .find(|o| o.id.eq_ignore_ascii_case(b))
-                    .map(|o| o.status.clone());
-                let target = Target::Note(b.clone());
-                pieces.push(Piece {
-                    text: self.shorts.bare(b).to_owned(),
-                    style: link_style(self, &target),
-                    link: Some(links.len()),
-                });
-                links.push(target);
-                pieces.push(match status {
-                    Some(s) => Piece::new(
-                        format!(" {}", s.as_deref().unwrap_or("-")),
-                        status_style(self, s.as_deref()),
-                    ),
-                    None => Piece::new(" missing", Style::new().red()),
-                });
+                pieces.extend(self.ticket_link(id, &mut links));
             }
             lines.push(pieces);
         }
@@ -2162,6 +2237,50 @@ impl App {
             link_style(self, t)
         }));
         (lines, links)
+    }
+}
+
+impl App {
+    /// A link to the ticket named `id`, for the lines above a ticket's
+    /// text: its bare name in its status's colour, with the letters to
+    /// type in bold, then its status, or "missing" if it isn't here.
+    fn ticket_link(&self, id: &str, links: &mut Vec<Target>) -> Vec<Piece> {
+        let status = self
+            .tickets
+            .iter()
+            .find(|o| o.id.eq_ignore_ascii_case(id))
+            .map(|o| o.status.clone());
+        let target = Target::Note(id.to_owned());
+        let style = link_style(self, &target);
+        let link = Some(links.len());
+        links.push(target);
+        let mut pieces = match self.shorts.split(id) {
+            (_, "", _) => vec![Piece {
+                text: self.shorts.bare(id).to_owned(),
+                style,
+                link,
+            }],
+            (_, short, rest) => vec![
+                Piece {
+                    text: short.to_owned(),
+                    style: style.bold(),
+                    link,
+                },
+                Piece {
+                    text: rest.to_owned(),
+                    style,
+                    link,
+                },
+            ],
+        };
+        pieces.push(match status {
+            Some(s) => Piece::new(
+                format!(" {}", s.as_deref().unwrap_or("-")),
+                status_style(self, s.as_deref()),
+            ),
+            None => Piece::new(" missing", Style::new().red()),
+        });
+        pieces
     }
 }
 
@@ -3397,12 +3516,125 @@ mod tests {
     }
 
     #[test]
-    fn a_child_whose_parent_is_filtered_out_stands_alone() {
+    fn a_search_that_matches_a_child_keeps_its_parents_for_context() {
         let (_d, mut app) = family();
         press(&mut app, "/epsilon\n");
-        assert_eq!(ids(&app), ["DCV-oooo"]);
+        assert_eq!(ids(&app), ["DCV-kkkk", "DCV-nnnn", "DCV-oooo"]);
+        assert_eq!(app.rows, [Row::Context, Row::Context, Row::Matched]);
+        // The selection lands on the match, not on its context.
+        assert_eq!(app.selected().unwrap().id, "DCV-oooo");
         let s = screen(&mut app);
-        assert!(s.contains("oooo doing Epsilon"), "{s}");
+        assert!(s.contains("oooo doing     Epsilon"), "{s}");
+        assert!(s.contains("/epsilon · 1 of 5"), "{s}");
+        // While searching, ↑ moves onto context and a narrower search
+        // moves off it, to a match.
+        press(&mut app, "/eps");
+        hit_key(&mut app, KeyCode::Up);
+        assert_eq!(app.selected().unwrap().id, "DCV-nnnn");
+        press(&mut app, "i");
+        assert_eq!(app.selected().unwrap().id, "DCV-oooo");
+    }
+
+    /// `family`, with Delta done, seen through a `doing` filter: only
+    /// Epsilon, under Delta, and Beta match.
+    fn doing_family() -> (tempfile::TempDir, App) {
+        let (d, mut app) = family();
+        app.folder
+            .set("nnnn", &[("status".into(), "done".into())])
+            .unwrap();
+        app.reload().unwrap();
+        // Open, all, draft, todo, doing.
+        press(&mut app, "ffff");
+        assert_eq!(app.statuses, Statuses::Only("doing".into()));
+        (d, app)
+    }
+
+    #[test]
+    fn a_filter_that_matches_a_child_shows_its_parents_dimmed_above_it() {
+        let (_d, mut app) = doing_family();
+        assert_eq!(ids(&app), ["DCV-kkkk", "DCV-nnnn", "DCV-oooo", "DCV-llll"]);
+        assert_eq!(
+            app.rows,
+            [Row::Context, Row::Context, Row::Matched, Row::Matched]
+        );
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let s = screen(&mut app);
+        // Every ancestor up to the root is there, indented as a tree, and
+        // the total counts only the matched.
+        assert!(s.contains("doing · 2 of 5"), "{s}");
+        assert!(s.contains("kkkk todo  ▾ Alpha"), "{s}");
+        assert!(s.contains("nnnn done    ▾ Delta"), "{s}");
+        assert!(s.contains("oooo doing     Epsilon"), "{s}");
+        // The context rows are grey throughout, their status too; the
+        // matched ones aren't.
+        let (_, delta) = spot(&s, "nnnn done");
+        let (x, _) = spot(&s, "done    ▾ Delta");
+        for col in [0, x, x + 10] {
+            assert_eq!(buffer[(col, delta)].fg, Color::DarkGray, "{col}");
+        }
+        let (x, epsilon) = spot(&s, "doing     Epsilon");
+        assert_ne!(buffer[(x, epsilon)].fg, Color::DarkGray);
+        assert_ne!(buffer[(x + 10, epsilon)].fg, Color::DarkGray);
+    }
+
+    #[test]
+    fn a_context_row_can_be_selected_and_opened_like_any_other() {
+        let (_d, mut app) = doing_family();
+        assert_eq!(app.selected().unwrap().id, "DCV-oooo");
+        press(&mut app, "k");
+        let delta = app.selected().unwrap().clone();
+        assert_eq!(delta.id, "DCV-nnnn");
+        assert!(screen(&mut app).contains("Part of kkkk todo"));
+        assert_eq!(press(&mut app, "\n"), Action::Edit(delta.path));
+        // A reload keeps it selected, and the filter stays.
+        app.reload().unwrap();
+        assert_eq!(app.selected().unwrap().id, "DCV-nnnn");
+        assert_eq!(app.statuses, Statuses::Only("doing".into()));
+    }
+
+    #[test]
+    fn the_ticket_names_its_parent_and_parts_and_they_can_be_followed() {
+        let (_d, mut app) = family();
+        press(&mut app, "j");
+        assert_eq!(app.selected().unwrap().id, "DCV-nnnn");
+        let s = screen_at(&mut app, 100, 30);
+        assert!(s.contains("Part of kkkk todo"), "{s}");
+        assert!(s.contains("Parts oooo doing"), "{s}");
+        // Alpha has a part and no parent; Epsilon a parent and no parts.
+        let (x, y) = spot(&s, "Part of kkkk");
+        click(&mut app, (x + 8, y));
+        assert_eq!(app.selected().unwrap().id, "DCV-kkkk");
+        let s = screen_at(&mut app, 100, 30);
+        assert!(s.contains("Parts nnnn todo"), "{s}");
+        assert!(!s.contains("Part of"), "{s}");
+        hit_key(&mut app, KeyCode::Backspace);
+        let s = screen_at(&mut app, 100, 30);
+        let (x, y) = spot(&s, "Parts oooo");
+        click(&mut app, (x + 7, y));
+        assert_eq!(app.selected().unwrap().id, "DCV-oooo");
+        let s = screen_at(&mut app, 100, 30);
+        assert!(s.contains("Part of nnnn todo"), "{s}");
+        assert!(!s.contains("Parts"), "{s}");
+        // Tab marks them like any link, in the order shown.
+        press(&mut app, "k");
+        hit_key(&mut app, KeyCode::Tab);
+        hit_key(&mut app, KeyCode::Tab);
+        hit_key(&mut app, KeyCode::Enter);
+        assert_eq!(app.selected().unwrap().id, "DCV-oooo");
+    }
+
+    #[test]
+    fn following_the_parent_to_a_context_row_keeps_the_filter() {
+        let (_d, mut app) = doing_family();
+        let s = screen_at(&mut app, 100, 30);
+        assert!(s.contains("Part of nnnn done"), "{s}");
+        let (x, y) = spot(&s, "Part of nnnn");
+        click(&mut app, (x + 8, y));
+        assert_eq!(app.selected().unwrap().id, "DCV-nnnn");
+        assert_eq!(app.statuses, Statuses::Only("doing".into()));
+        assert_eq!(ids(&app).len(), 4);
     }
 
     #[test]

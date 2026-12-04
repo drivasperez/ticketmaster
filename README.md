@@ -99,6 +99,15 @@ blockers and what it blocks, and `tk doctor` reports a blocker that names no
 ticket and blockers that go round in a circle. In `tk ui` a blocked ticket
 is dimmed and its detail pane names its blockers.
 
+`tk ui` nests a ticket under its parent, with `▾` on an open parent, `▸N`
+on a folded one and `z` to fold. When a filter or search matches a ticket
+but not its parent, the parent is still shown above it, dimmed, and so is
+every ancestor up to the root; a dimmed row can be selected, opened and
+followed like any other, but isn't counted in the list's total. The detail
+pane names a ticket's parent ("Part of") and its children ("Parts") beside
+its blockers, each a link in its status's colour. The board and who views
+stay flat.
+
 `tk ready` lists the open tickets to pick up: those whose status isn't
 before `new_status` (so not drafts), that nobody holds and that aren't in
 the claimed status, whose blockers are all closed, and that have no open
