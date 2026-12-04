@@ -349,11 +349,12 @@ pub struct Set {
 }
 
 /// One field `set` changed, and what it was before (if it was there).
+/// `to` is `None` when the field was removed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FieldChange {
     pub field: String,
     pub from: Option<String>,
-    pub to: String,
+    pub to: Option<String>,
 }
 
 /// What `doctor --fix` did.
@@ -684,18 +685,31 @@ impl Folder {
                     "tags" => Some(note::list(&text, key).join(", ")).filter(|t| !t.is_empty()),
                     _ => note::field(&text, key),
                 },
-                to: value.clone(),
+                to: Some(value.clone()),
             });
+            match key.as_str() {
+                "id" => bail!("a ticket's id doesn't change; `tk doctor --fix` renames duplicates"),
+                "created" => bail!("created records when the ticket was made"),
+                BLOCKED_BY => bail!("use `tk block` and `tk unblock` to change blocked_by"),
+                "status" | "kind" if value.is_empty() => {
+                    bail!("every ticket needs a {key}, so it can't be removed")
+                }
+                "tags" => {}
+                _ if value.is_empty() => {
+                    check_field_name(key)?;
+                    changes.last_mut().expect("pushed above").to = None;
+                    text = note::remove_field(&text, key);
+                    continue;
+                }
+                _ => {}
+            }
             match key.as_str() {
                 "status" => self.config.check_status(value)?,
                 "kind" => self.config.check_kind(value)?,
                 "priority" => self.config.check_priority(value)?,
-                "id" => bail!("a ticket's id doesn't change; `tk doctor --fix` renames duplicates"),
-                "created" => bail!("created records when the ticket was made"),
-                BLOCKED_BY => bail!("use `tk block` and `tk unblock` to change blocked_by"),
                 "parent" => {
                     let link = self.parent_value(&ticket, value)?;
-                    changes.last_mut().expect("pushed above").to = link.clone();
+                    changes.last_mut().expect("pushed above").to = Some(link.clone());
                     text = note::set_field(&text, key, &link);
                     continue;
                 }
@@ -708,14 +722,7 @@ impl Folder {
                     text = note::set_list(&text, key, &tags);
                     continue;
                 }
-                _ if key.is_empty()
-                    || !key
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') =>
-                {
-                    bail!("{key:?} isn't a field name")
-                }
-                _ => {}
+                _ => check_field_name(key)?,
             }
             text = note::set_field(&text, key, value);
         }
@@ -731,7 +738,7 @@ impl Folder {
             changes.push(FieldChange {
                 field: "claimed".into(),
                 from: Some(claimed),
-                to: String::new(),
+                to: None,
             });
         }
         replace_note(&ticket.path, &text)?;
@@ -778,12 +785,8 @@ impl Folder {
     }
 
     /// What `set` writes for `parent=value`: a link to the ticket `value`
-    /// names, or nothing when `value` is empty, which takes the parent away.
-    /// A ticket can't be its own parent, or its own parent's.
+    /// names. (An empty value removes the field before this.) A ticket can't be its own parent, or its own parent's.
     fn parent_value(&self, ticket: &Ticket, value: &str) -> anyhow::Result<String> {
-        if value.is_empty() {
-            return Ok(String::new());
-        }
         let parent = self.find(value)?;
         let tickets = self.scan()?.tickets;
         let mut up = Some(parent.id.clone());
@@ -1675,6 +1678,18 @@ fn now() -> String {
         .to_string()
 }
 
+/// Fails unless `key` could be a front-matter field's name.
+fn check_field_name(key: &str) -> anyhow::Result<()> {
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        bail!("{key:?} isn't a field name");
+    }
+    Ok(())
+}
+
 /// Held while tk changes the folder, so two tk processes don't hand out the
 /// same id or lose each other's edits: an OS advisory lock on `.tk.lock`.
 /// The file stays; the lock goes when the `Lock` drops or the process dies,
@@ -2041,6 +2056,90 @@ mod tests {
                 .replace("status: todo", "status: doing")
                 .replace("  - dcv/ticket\n---", "  - dcv/ticket\nthreads: t31\n---")
         );
+    }
+
+    #[test]
+    fn an_empty_value_removes_the_field_and_leaves_every_other_byte() {
+        let (_d, folder) = folder();
+        let front = "kind: bug\nparent: \"[[DCV-mmmm Big]]\"\nthreads:  t31 \r\npriority: p1\n";
+        ticket(&folder, "DCV-kkkk Job", "todo", front);
+        let path = folder.find("kkkk").unwrap().path;
+        let before = fs::read_to_string(&path).unwrap();
+        let set = folder
+            .set(
+                "kkkk",
+                &[
+                    ("parent".into(), String::new()),
+                    ("threads".into(), String::new()),
+                    ("missing".into(), String::new()),
+                ],
+            )
+            .unwrap();
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            after,
+            before
+                .replace("parent: \"[[DCV-mmmm Big]]\"\n", "")
+                .replace("threads:  t31 \r\n", "")
+        );
+        assert_eq!(set.ticket.parent, None);
+        // Each removal says what was there, and that it's gone.
+        let changes: Vec<_> = set
+            .changes
+            .iter()
+            .map(|c| (c.field.as_str(), c.from.as_deref(), c.to.as_deref()))
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                ("parent", Some("[[DCV-mmmm Big]]"), None),
+                ("threads", Some("t31"), None),
+                ("missing", None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn fields_a_ticket_needs_refuse_to_be_removed() {
+        let (_d, folder) = folder();
+        ticket(
+            &folder,
+            "DCV-kkkk Job",
+            "todo",
+            "kind: bug\ncreated: 2026-12-01T00:00:00Z\n",
+        );
+        let path = folder.find("kkkk").unwrap().path;
+        let before = fs::read_to_string(&path).unwrap();
+        for field in ["id", "status", "kind", "created", BLOCKED_BY] {
+            // Even alongside a field that could go, nothing is written.
+            let err = folder
+                .set(
+                    "kkkk",
+                    &[("kind".into(), "bug".into()), (field.into(), String::new())],
+                )
+                .unwrap_err();
+            assert!(!err.to_string().is_empty(), "{field}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), before, "{field}");
+        }
+    }
+
+    #[test]
+    fn empty_tags_stay_as_an_empty_list() {
+        let (_d, folder) = folder();
+        let t = folder
+            .create(&new("X", "bug"), &mut draws(&["kqzv"]))
+            .unwrap();
+        let before = fs::read_to_string(&t.path).unwrap();
+        let set = folder
+            .set("kqzv", &[("tags".into(), String::new())])
+            .unwrap();
+        assert_eq!(set.changes[0].to.as_deref(), Some(""));
+        let after = fs::read_to_string(&t.path).unwrap();
+        assert_eq!(
+            after,
+            before.replace("tags:\n  - dcv/ticket\n", "tags: []\n")
+        );
+        assert!(note::list(&after, "tags").is_empty());
     }
 
     #[test]
@@ -2618,7 +2717,10 @@ mod tests {
         let set = folder
             .set("mmmm", &[("parent".into(), review.id.clone())])
             .unwrap();
-        assert_eq!(set.changes[0].to, "[[DCV-kqzv Code review]]");
+        assert_eq!(
+            set.changes[0].to.as_deref(),
+            Some("[[DCV-kqzv Code review]]")
+        );
         assert_eq!(set.ticket.parent.as_deref(), Some("DCV-kqzv"));
         let after = fs::read_to_string(&threads.path).unwrap();
         assert_eq!(
@@ -3346,7 +3448,7 @@ mod tests {
             Some(&FieldChange {
                 field: "claimed".into(),
                 from: Some("2026-12-01T00:00:00Z".into()),
-                to: String::new(),
+                to: None,
             })
         );
         let t = folder.find("kkkk").unwrap();

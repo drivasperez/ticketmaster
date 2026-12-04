@@ -94,7 +94,8 @@ enum Command {
     /// Set front-matter fields, such as status=done
     Set {
         ticket: String,
-        /// FIELD=VALUE pairs; tags takes a comma-separated list
+        /// FIELD=VALUE pairs; tags takes a comma-separated list, and an
+        /// empty VALUE removes the field
         #[arg(required = true)]
         fields: Vec<String>,
     },
@@ -432,14 +433,16 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let set = folder.set(&ticket, &fields)?;
+            let bare = folder.config.bare(&set.ticket.id);
             for c in &set.changes {
-                let from = c.from.as_deref().unwrap_or("(none)");
-                println!(
-                    "{} {}: {from} → {}",
-                    folder.config.bare(&set.ticket.id),
-                    c.field,
-                    c.to
-                );
+                match &c.to {
+                    Some(to) => {
+                        let from = c.from.as_deref().unwrap_or("(none)");
+                        println!("{bare} {}: {from} → {to}", c.field);
+                    }
+                    None if c.from.is_none() => println!("{bare} has no {}", c.field),
+                    None => println!("{bare} removed {}", c.field),
+                }
             }
         }
         Command::Note {

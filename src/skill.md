@@ -21,6 +21,7 @@ MD
 tk new "Title" --kind bug --no-template   # skip the kind's template, keep the footer
 tk set DCV-kqzv status=doing    # any front-matter field; status, kind and priority are checked
 tk set DCV-lmxt parent=DCV-kqzv # make it part of another ticket; `parent=` takes it away
+tk set DCV-kqzv threads=        # an empty value removes the field (not id, status, kind or created)
 tk note DCV-kqzv --as claude-2 "Reproduced it; the lock fixes it."
                                 # or --body-file -; the author (--as or TK_AS) is required
 tk ready                        # tickets to pick up: past draft, unclaimed, unblocked, no open children; --json

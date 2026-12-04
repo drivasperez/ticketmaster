@@ -260,8 +260,12 @@ pub fn set_field(text: &str, key: &str, value: &str) -> String {
     replace_key(text, key, &format!("{key}: {}\n", quote(value)))
 }
 
-/// The text with `key` set to a block list of `items`.
+/// The text with `key` set to a block list of `items`, or to `[]` when
+/// there are none.
 pub fn set_list(text: &str, key: &str, items: &[String]) -> String {
+    if items.is_empty() {
+        return replace_key(text, key, &format!("{key}: []\n"));
+    }
     let mut lines = format!("{key}:\n");
     for item in items {
         lines.push_str(&format!("  - {}\n", quote(item)));

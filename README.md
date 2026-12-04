@@ -23,6 +23,7 @@ tk set DCV-kqzv status=doing
 tk show kq                      # a unique prefix of the letters works too
 tk note DCV-kqzv --as claude-2 "Found it in note.rs"   # or --body-file -; --as or TK_AS is required
 tk set DCV-kqzv priority=p1     # if .tk.toml lists priorities
+tk set DCV-kqzv parent=         # an empty value removes the field
 tk new "Part of it" --kind feature --parent DCV-kqzv
 tk list --parent DCV-kqzv       # its children; tk show lists them too
 tk block DCV-lmxt DCV-kqzv      # DCV-kqzv must close first; tk unblock undoes it
@@ -195,7 +196,9 @@ each session starts with it; `tk prime --hook` prints the settings to put in the
 ```
 
 Front-matter values are one line each: `tk set` refuses a value with a
-line break. Quoted values are read as YAML reads them, escapes and all, and
+line break, and an empty value removes the field's line, except for `id`,
+`status`, `kind` and `created`, which a ticket needs, and `tags`, which
+becomes `[]`. Quoted values are read as YAML reads them, escapes and all, and
 a note written with CRLF line endings keeps them. `--json` always gives a
 ticket's `priority`, `assignee`, `claimed` and `parent` (null when unset)
 and `blocked_by` (`[]` when empty).
