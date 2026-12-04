@@ -11,6 +11,8 @@ tk set DCV-kqzv status=doing
 tk show kq                      # a unique prefix of the letters works too
 tk note DCV-kqzv --as claude-2 "Found it in note.rs"   # or --body-file -, TK_AS
 tk set DCV-kqzv priority=p1     # if .tk.toml lists priorities
+tk new "Part of it" --kind feature --parent DCV-kqzv
+tk list --parent DCV-kqzv       # its children; tk show lists them too
 tk doctor
 tk skill                        # instructions for agents
 ```

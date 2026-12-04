@@ -25,6 +25,9 @@ pub struct Ticket {
     pub priority: Option<String>,
     /// When it was created, as written in front matter.
     pub created: Option<String>,
+    /// The name of the ticket this one is part of, from front matter's
+    /// `parent`, which is usually a link such as `"[[DCV-kqzv Title]]"`.
+    pub parent: Option<String>,
     pub path: PathBuf,
 }
 
@@ -48,6 +51,8 @@ pub struct NewTicket<'a> {
     pub priority: Option<&'a str>,
     pub tags: &'a [String],
     pub body: &'a str,
+    /// A ticket this one is part of, named any way `find` accepts.
+    pub parent: Option<&'a str>,
 }
 
 /// Which tickets `list` gives.
@@ -97,6 +102,11 @@ pub enum Problem {
         path: PathBuf,
         target: String,
     },
+    /// A ticket's `parent` names no ticket in the folder.
+    MissingParent {
+        path: PathBuf,
+        parent: String,
+    },
 }
 
 impl std::fmt::Display for Problem {
@@ -130,6 +140,9 @@ impl std::fmt::Display for Problem {
             }
             Problem::BrokenLink { path, target } => {
                 write!(f, "{}: [[{target}]] names no ticket here", name(path))
+            }
+            Problem::MissingParent { path, parent } => {
+                write!(f, "{}: parent {parent} names no ticket here", name(path))
             }
         }
     }
@@ -276,6 +289,7 @@ impl Folder {
         if title.is_empty() {
             bail!("the title is empty");
         }
+        let parent = new.parent.map(|p| self.find(p)).transpose()?;
         let mut tags = self.config.tags.clone();
         for tag in new.tags {
             if !tags.contains(tag) {
@@ -293,6 +307,9 @@ impl Folder {
             text.push_str(&format!("priority: {}\n", note::quote(p)));
         }
         text.push_str(&format!("created: {}\n", now()));
+        if let Some(p) = &parent {
+            text.push_str(&format!("parent: {}\n", note::quote(&parent_link(p))));
+        }
         if !tags.is_empty() {
             text.push_str("tags:\n");
             for tag in &tags {
@@ -368,6 +385,12 @@ impl Folder {
                 "priority" => self.config.check_priority(value)?,
                 "id" => bail!("a ticket's id doesn't change; `tk doctor --fix` renames duplicates"),
                 "created" => bail!("created records when the ticket was made"),
+                "parent" => {
+                    let link = self.parent_value(&ticket, value)?;
+                    changes.last_mut().expect("pushed above").to = link.clone();
+                    text = note::set_field(&text, key, &link);
+                    continue;
+                }
                 "tags" => {
                     let tags: Vec<String> = value
                         .split(',')
@@ -428,6 +451,50 @@ impl Folder {
             .unwrap_or("## Related")
             .trim()
             .to_owned()
+    }
+
+    /// What `set` writes for `parent=value`: a link to the ticket `value`
+    /// names, or nothing when `value` is empty, which takes the parent away.
+    /// A ticket can't be its own parent, or its own parent's.
+    fn parent_value(&self, ticket: &Ticket, value: &str) -> anyhow::Result<String> {
+        if value.is_empty() {
+            return Ok(String::new());
+        }
+        let parent = self.find(value)?;
+        let (tickets, _) = self.scan()?;
+        let mut up = Some(parent.id.clone());
+        let mut steps = 0;
+        while let Some(id) = up {
+            if id.eq_ignore_ascii_case(&ticket.id) {
+                bail!(
+                    "{} is part of {}, so it can't be its parent",
+                    parent.id,
+                    ticket.id
+                );
+            }
+            steps += 1;
+            if steps > tickets.len() {
+                break;
+            }
+            up = tickets
+                .iter()
+                .find(|t| t.id.eq_ignore_ascii_case(&id))
+                .and_then(|t| t.parent.clone());
+        }
+        Ok(parent_link(&parent))
+    }
+
+    /// The tickets whose parent is `id`, open or not, in list order.
+    pub fn children(&self, id: &str) -> anyhow::Result<Vec<Ticket>> {
+        Ok(self
+            .list(Scope::All)?
+            .into_iter()
+            .filter(|t| {
+                t.parent
+                    .as_ref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(id))
+            })
+            .collect())
     }
 
     /// Everything wrong in the folder.
@@ -493,8 +560,22 @@ impl Folder {
             .collect();
         let ticket_link = format!("{}-", self.config.prefix);
         for t in &tickets {
+            // A parent that names no ticket is reported once, as that.
+            let missing_parent = t
+                .parent
+                .as_ref()
+                .filter(|p| !tickets.iter().any(|o| o.id.eq_ignore_ascii_case(p)));
+            if let Some(parent) = missing_parent {
+                problems.push(Problem::MissingParent {
+                    path: t.path.clone(),
+                    parent: parent.clone(),
+                });
+            }
             let text = fs::read_to_string(&t.path)?;
             for target in note::links(&text) {
+                if missing_parent.is_some_and(|p| target.split(' ').next() == Some(p)) {
+                    continue;
+                }
                 if target.starts_with(&ticket_link) && !stems.iter().any(|s| s == target) {
                     problems.push(Problem::BrokenLink {
                         path: t.path.clone(),
@@ -668,8 +749,22 @@ pub fn read_ticket(path: &Path, text: &str) -> Option<Ticket> {
         kind: note::field(text, "kind"),
         priority: note::field(text, "priority"),
         created: note::field(text, "created"),
+        parent: note::field(text, "parent").and_then(|p| parent_name(&p)),
         path: path.to_owned(),
     })
+}
+
+/// The ticket name in a `parent` value: the first word of its link, or of
+/// the value itself when it isn't a link.
+fn parent_name(value: &str) -> Option<String> {
+    let target = note::links(value).into_iter().next().unwrap_or(value);
+    target.split_whitespace().next().map(str::to_owned)
+}
+
+/// The link a child's `parent` holds: `[[DCV-kqzv Title]]`, naming the
+/// parent's note.
+fn parent_link(parent: &Ticket) -> String {
+    format!("[[{}]]", stem(&parent.path))
 }
 
 fn stem(path: &Path) -> String {
@@ -788,6 +883,7 @@ mod tests {
             priority: None,
             tags: &[],
             body: "",
+            parent: None,
         }
     }
 
@@ -804,6 +900,7 @@ mod tests {
                     priority: None,
                     tags: &tags,
                     body: "It breaks.\n",
+                    parent: None,
                 },
                 &mut draws(&["kqzv"]),
             )
@@ -1307,6 +1404,150 @@ mod tests {
         let text = fs::read_to_string(&t.path).unwrap();
         assert_eq!(note::list(&text, "tags"), ["mine", "dcv/ticket"]);
         assert!(text.ends_with("Batch sending.\n"));
+    }
+
+    #[test]
+    fn a_parent_is_written_as_a_link_and_read_back_as_a_name() {
+        let (_d, folder) = folder();
+        let review = folder
+            .create(&new("Code review", "feature"), &mut draws(&["kqzv"]))
+            .unwrap();
+        let page = folder
+            .create(
+                &NewTicket {
+                    parent: Some("KQZV"),
+                    ..new("Review page", "feature")
+                },
+                &mut draws(&["llll"]),
+            )
+            .unwrap();
+        assert_eq!(page.parent.as_deref(), Some("DCV-kqzv"));
+        let text = fs::read_to_string(&page.path).unwrap();
+        assert!(
+            text.contains("created: ")
+                && text.contains("\nparent: \"[[DCV-kqzv Code review]]\"\ntags:\n"),
+            "{text}"
+        );
+        // Setting it writes the link too, and says so.
+        let threads = folder
+            .create(&new("Threads", "feature"), &mut draws(&["mmmm"]))
+            .unwrap();
+        let before = fs::read_to_string(&threads.path).unwrap();
+        let set = folder
+            .set("mmmm", &[("parent".into(), review.id.clone())])
+            .unwrap();
+        assert_eq!(set.changes[0].to, "[[DCV-kqzv Code review]]");
+        assert_eq!(set.ticket.parent.as_deref(), Some("DCV-kqzv"));
+        let after = fs::read_to_string(&threads.path).unwrap();
+        assert_eq!(
+            after,
+            before.replace(
+                "  - dcv/ticket\n---",
+                "  - dcv/ticket\nparent: \"[[DCV-kqzv Code review]]\"\n---"
+            )
+        );
+        // An empty value takes the parent away.
+        let set = folder
+            .set("mmmm", &[("parent".into(), String::new())])
+            .unwrap();
+        assert_eq!(set.ticket.parent, None);
+        // A parent that names no ticket is refused.
+        assert!(
+            folder
+                .set("mmmm", &[("parent".into(), "zzzz".into())])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_ticket_cannot_be_its_own_ancestor() {
+        let (_d, folder) = folder();
+        folder
+            .create(&new("A", "feature"), &mut draws(&["kkkk"]))
+            .unwrap();
+        folder
+            .create(
+                &NewTicket {
+                    parent: Some("kkkk"),
+                    ..new("B", "feature")
+                },
+                &mut draws(&["llll"]),
+            )
+            .unwrap();
+        for (child, parent) in [("kkkk", "kkkk"), ("kkkk", "llll")] {
+            let err = folder
+                .set(child, &[("parent".into(), parent.into())])
+                .unwrap_err();
+            assert!(err.to_string().contains("can't be its parent"), "{err}");
+        }
+    }
+
+    #[test]
+    fn children_are_the_tickets_naming_a_parent() {
+        let (_d, folder) = folder();
+        let d = &folder.dir;
+        fs::write(
+            d.join("DCV-kkkk Parent.md"),
+            "---\nid: DCV-kkkk\nstatus: todo\n---\n",
+        )
+        .unwrap();
+        // A link, a link with an alias, a bare name, and a done child.
+        fs::write(
+            d.join("DCV-llll One.md"),
+            "---\nid: DCV-llll\nstatus: todo\ncreated: 2026-12-01T00:00:00Z\nparent: \"[[DCV-kkkk Parent]]\"\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            d.join("DCV-mmmm Two.md"),
+            "---\nid: DCV-mmmm\nstatus: done\ncreated: 2026-12-02T00:00:00Z\nparent: \"[[DCV-kkkk Parent|the parent]]\"\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            d.join("DCV-nnnn Three.md"),
+            "---\nid: DCV-nnnn\nstatus: todo\ncreated: 2026-12-03T00:00:00Z\nparent: dcv-kkkk\n---\n",
+        )
+        .unwrap();
+        let kids: Vec<_> = folder
+            .children("DCV-kkkk")
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.id, t.status.unwrap()))
+            .collect();
+        assert_eq!(
+            kids,
+            [
+                ("DCV-llll".to_string(), "todo".to_string()),
+                ("DCV-nnnn".into(), "todo".into()),
+                ("DCV-mmmm".into(), "done".into()),
+            ]
+        );
+        assert!(folder.children("DCV-llll").unwrap().is_empty());
+        assert!(folder.problems().unwrap().is_empty());
+    }
+
+    #[test]
+    fn doctor_reports_a_parent_that_names_no_ticket() {
+        let (_d, folder) = folder();
+        fs::write(
+            folder.dir.join("DCV-llll Orphan.md"),
+            "---\nid: DCV-llll\nstatus: todo\nparent: \"[[DCV-kqzv Gone]]\"\n---\nSee [[DCV-mmmm Also gone]].\n",
+        )
+        .unwrap();
+        let shown: Vec<String> = folder
+            .problems()
+            .unwrap()
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        // Once as a missing parent, not again as a broken link; other
+        // broken links are still reported.
+        assert_eq!(
+            shown,
+            [
+                "DCV-llll Orphan.md: parent DCV-kqzv names no ticket here",
+                "DCV-llll Orphan.md: [[DCV-mmmm Also gone]] names no ticket here",
+            ]
+        );
     }
 
     #[test]

@@ -38,6 +38,9 @@ enum Command {
         /// Only tickets with this priority (repeatable)
         #[arg(long)]
         priority: Vec<String>,
+        /// Only the tickets that are part of this one
+        #[arg(long)]
+        parent: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -68,6 +71,9 @@ enum Command {
         /// Read the ticket's text from a file, or `-` for stdin
         #[arg(long)]
         body_file: Option<PathBuf>,
+        /// The ticket this one is part of
+        #[arg(long)]
+        parent: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -179,12 +185,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             status,
             kind,
             priority,
+            parent,
             json,
         } => {
             let folder = open()?;
             for p in &priority {
                 folder.config.check_priority(p)?;
             }
+            let parent = parent.map(|p| folder.find(&p)).transpose()?;
             let scope = if all || !status.is_empty() {
                 Scope::All
             } else {
@@ -199,6 +207,13 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 .filter(|t| kind.is_empty() || t.kind.as_ref().is_some_and(|k| kind.contains(k)))
                 .filter(|t| {
                     priority.is_empty() || t.priority.as_ref().is_some_and(|p| priority.contains(p))
+                })
+                .filter(|t| {
+                    parent.as_ref().is_none_or(|p| {
+                        t.parent
+                            .as_ref()
+                            .is_some_and(|tp| tp.eq_ignore_ascii_case(&p.id))
+                    })
                 })
                 .collect();
             let shorts = Shorts::of(&folder)?;
@@ -217,16 +232,20 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let t = folder.find(&ticket)?;
             let text = std::fs::read_to_string(&t.path)?;
             let shorts = Shorts::of(&folder)?;
+            let children = folder.children(&t.id)?;
             if json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(
-                        &json!({ "ticket": with_short(&t, &shorts)?, "text": text })
-                    )?
+                    serde_json::to_string_pretty(&json!({
+                        "ticket": with_short(&t, &shorts)?,
+                        "text": text,
+                        "children": children
+                    }))?
                 );
             } else {
                 println!("{}", shorts.paint_path(&t.path, &t.id, Color::detect()));
                 print!("{text}");
+                print!("{}", children_section(&children));
             }
         }
         Command::New {
@@ -237,6 +256,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             tag,
             body,
             body_file,
+            parent,
             json,
         } => {
             let folder = open()?;
@@ -259,6 +279,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     priority: priority.as_deref(),
                     tags: &tag,
                     body: &body,
+                    parent: parent.as_deref(),
                 },
                 &mut id::draw,
             )?;
@@ -410,6 +431,30 @@ fn table(tickets: &[Ticket], config: &Config, shorts: &Shorts, color: Color) -> 
     out
 }
 
+/// What `tk show` prints after a parent's note: each child's name, status
+/// and title, indented under a heading. Nothing for a ticket with none.
+fn children_section(children: &[Ticket]) -> String {
+    if children.is_empty() {
+        return String::new();
+    }
+    let id_w = children.iter().map(|t| t.id.len()).max().unwrap_or(0);
+    let status_w = children
+        .iter()
+        .map(|t| t.status.as_deref().unwrap_or("-").len())
+        .max()
+        .unwrap_or(0);
+    let mut out = String::from("\nChildren:\n");
+    for t in children {
+        out.push_str(&format!(
+            "  {:id_w$}  {:status_w$}  {}\n",
+            t.id,
+            t.status.as_deref().unwrap_or("-"),
+            t.title
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +479,7 @@ mod tests {
                 priority,
                 tags: &[],
                 body: "",
+                parent: None,
             };
             folder.create(&new, &mut || name.to_owned()).unwrap();
         }
@@ -456,5 +502,38 @@ mod tests {
             table(&tickets, &config),
             "DCV-kkkk  todo  p0  bug  Title\nDCV-llll  todo  -   bug  Title\n"
         );
+    }
+
+    #[test]
+    fn show_lists_children_with_their_statuses() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(config::FILE),
+            toml::to_string(&Config::starter("DCV")).unwrap(),
+        )
+        .unwrap();
+        let note = |name: &str, front: &str| {
+            let id = name.split(' ').next().unwrap();
+            std::fs::write(
+                dir.path().join(format!("{name}.md")),
+                format!("---\nid: {id}\n{front}---\n"),
+            )
+            .unwrap();
+        };
+        note("DCV-kkkk Code review", "status: doing\n");
+        note(
+            "DCV-llll Review page",
+            "status: todo\ncreated: 2026-12-01T00:00:00Z\nparent: \"[[DCV-kkkk Code review]]\"\n",
+        );
+        note(
+            "DCV-mmmm Threads",
+            "status: done\ncreated: 2026-12-02T00:00:00Z\nparent: \"[[DCV-kkkk Code review]]\"\n",
+        );
+        let folder = Folder::open(dir.path()).unwrap();
+        assert_eq!(
+            children_section(&folder.children("DCV-kkkk").unwrap()),
+            "\nChildren:\n  DCV-llll  todo  Review page\n  DCV-mmmm  done  Threads\n"
+        );
+        assert_eq!(children_section(&folder.children("DCV-llll").unwrap()), "");
     }
 }

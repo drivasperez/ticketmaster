@@ -13,12 +13,13 @@ live; don't guess.
 ## Commands
 
 ```sh
-tk list                         # open tickets; --all, --status S, --kind K, --priority P, --json
-tk show DCV-kqzv                # print a ticket (any case; `kqzv`, or a unique prefix like `kq`, works too)
+tk list                         # open tickets; --all, --status S, --kind K, --priority P, --parent P, --json
+tk show DCV-kqzv                # print a ticket and its children (any case; `kqzv`, or a unique prefix like `kq`, works too)
 tk new "Title" --kind bug --body-file - <<'MD'
 What is wrong, why it matters, and how we'll know it's fixed.
 MD
 tk set DCV-kqzv status=doing    # any front-matter field; status, kind and priority are checked
+tk set DCV-lmxt parent=DCV-kqzv # make it part of another ticket; `parent=` takes it away
 tk note DCV-kqzv --as claude-2 "Reproduced it; the lock fixes it."
                                 # or --body-file -; TK_AS sets the author
 tk doctor                       # report duplicate ids, notes with no id, bad statuses, broken links
@@ -46,6 +47,9 @@ are added.
 
 - Write the body as prose for a person to read: what is wrong or wanted,
   why, and how to test it. Add `--tag ai-written` when you wrote it.
+- When work is several tickets, make one ticket for the whole and give
+  the others it as their parent: `tk new "Part" --kind feature --parent
+  DCV-kqzv`. tk writes `parent` as a link to the parent's note.
 - Don't edit `id` or `created`. To change a ticket's prose, edit its file
   directly; tk only manages the front matter.
 - Record progress and findings with `tk note`, not by rewriting the

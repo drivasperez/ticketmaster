@@ -66,8 +66,15 @@ pub struct App {
     tickets: Vec<Ticket>,
     /// Each ticket's whole note, lowercased, for search.
     texts: Vec<String>,
-    /// Indexes into `tickets` that pass the filters, in order.
+    /// Indexes into `tickets` that pass the filters, in order, with each
+    /// child right after its parent (or its parent's last child).
     shown: Vec<usize>,
+    /// How deep each of `shown` sits under parents that are shown.
+    depth: Vec<usize>,
+    /// How many children each of `shown` has among the shown or folded.
+    kids: Vec<usize>,
+    /// Parents whose children are hidden, by name.
+    folded: Vec<String>,
     list: ListState,
     statuses: Statuses,
     kind: Option<String>,
@@ -101,6 +108,9 @@ impl App {
             tickets: vec![],
             texts: vec![],
             shown: vec![],
+            depth: vec![],
+            kids: vec![],
+            folded: vec![],
             list: ListState::default(),
             statuses: Statuses::Open,
             kind: None,
@@ -159,9 +169,31 @@ impl App {
     }
 
     fn refilter(&mut self, keep: Option<&str>) {
-        self.shown = (0..self.tickets.len())
+        let matched: Vec<usize> = (0..self.tickets.len())
             .filter(|&i| self.matches(i))
             .collect();
+        // A ticket to keep selected is never folded away: its parents open.
+        if let Some(id) = keep {
+            let mut up = self
+                .tickets
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.parent.clone());
+            let mut steps = 0;
+            while let Some(p) = up.filter(|_| steps <= self.tickets.len()) {
+                self.folded.retain(|f| !f.eq_ignore_ascii_case(&p));
+                up = self
+                    .tickets
+                    .iter()
+                    .find(|t| t.id.eq_ignore_ascii_case(&p))
+                    .and_then(|t| t.parent.clone());
+                steps += 1;
+            }
+        }
+        let tree = nest(&self.tickets, &matched, &self.folded);
+        self.shown = tree.iter().map(|r| r.0).collect();
+        self.depth = tree.iter().map(|r| r.1).collect();
+        self.kids = tree.iter().map(|r| r.2).collect();
         let at = keep
             .and_then(|id| self.shown.iter().position(|&i| self.tickets[i].id == id))
             .or_else(|| {
@@ -338,6 +370,36 @@ impl App {
                 || self.texts.get(i).is_some_and(|x| x.contains(&query)))
     }
 
+    /// Folds or unfolds the selected ticket's children. On a ticket with
+    /// none, folds its parent and selects that.
+    fn toggle_fold(&mut self) {
+        let Some(at) = self.list.selected() else {
+            return;
+        };
+        let t = &self.tickets[self.shown[at]];
+        let target = if self.kids[at] > 0 {
+            t.id.clone()
+        } else {
+            match self.parent_row(at) {
+                Some(p) => self.tickets[self.shown[p]].id.clone(),
+                None => return,
+            }
+        };
+        match self.folded.iter().position(|f| *f == target) {
+            Some(i) => {
+                self.folded.remove(i);
+            }
+            None => self.folded.push(target.clone()),
+        }
+        self.refilter(Some(&target));
+    }
+
+    /// The row of the parent a shown row sits under, if any.
+    fn parent_row(&self, at: usize) -> Option<usize> {
+        let d = *self.depth.get(at)?;
+        (d > 0).then(|| (0..at).rev().find(|&r| self.depth[r] < d))?
+    }
+
     fn cycle_filter(&mut self) {
         let statuses = &self.folder.config.statuses;
         self.statuses = match &self.statuses {
@@ -447,6 +509,7 @@ impl App {
                                 priority: None,
                                 tags: &[],
                                 body: "",
+                                parent: None,
                             },
                             draw,
                         )?;
@@ -540,6 +603,7 @@ impl App {
             }
             KeyCode::Char('f') => self.cycle_filter(),
             KeyCode::Char('t') => self.cycle_kind(),
+            KeyCode::Char('z') => self.toggle_fold(),
             KeyCode::Char('s') => self.pick_status(),
             KeyCode::Char('p') => self.pick_priority(),
             KeyCode::Char(']') => self.cycle_status(1)?,
@@ -562,6 +626,63 @@ impl App {
         }
         Ok(Action::None)
     }
+}
+
+/// The `matched` tickets (indexes into `tickets`, in list order) arranged
+/// as a tree: each child follows its parent, when the parent is matched
+/// too, and the children of `folded` parents are left out. Gives each row's
+/// index, depth, and how many children it has, folded or not.
+fn nest(tickets: &[Ticket], matched: &[usize], folded: &[String]) -> Vec<(usize, usize, usize)> {
+    let parent_of = |i: usize| -> Option<usize> {
+        let p = tickets[i].parent.as_ref()?;
+        matched
+            .iter()
+            .copied()
+            .find(|&j| j != i && tickets[j].id.eq_ignore_ascii_case(p))
+    };
+    let parents: Vec<Option<usize>> = matched.iter().map(|&i| parent_of(i)).collect();
+    let children = |of: usize| -> Vec<usize> {
+        matched
+            .iter()
+            .zip(&parents)
+            .filter(|(_, p)| **p == Some(of))
+            .map(|(&i, _)| i)
+            .collect()
+    };
+    let mut out = Vec::new();
+    let mut seen = vec![false; tickets.len()];
+    // Roots are tickets whose parent isn't matched. Tickets in a loop of
+    // parents have none, so they're added as roots at the end.
+    let roots = matched.iter().zip(&parents).filter(|(_, p)| p.is_none());
+    let mut stack: Vec<(usize, usize)> = roots.rev().map(|(&i, _)| (i, 0)).collect();
+    let mut leftovers = matched.iter().copied();
+    while let Some((i, depth)) = stack
+        .pop()
+        .or_else(|| leftovers.find(|&i| !seen[i]).map(|i| (i, 0)))
+    {
+        if seen[i] {
+            continue;
+        }
+        seen[i] = true;
+        let kids = children(i);
+        out.push((i, depth, kids.len()));
+        if !folded
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(&tickets[i].id))
+        {
+            stack.extend(kids.into_iter().rev().map(|k| (k, depth + 1)));
+        } else {
+            // Folded children count as seen, so they don't turn up as roots.
+            let mut hide = kids;
+            while let Some(k) = hide.pop() {
+                if !seen[k] {
+                    seen[k] = true;
+                    hide.extend(children(k));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The folder's notes and when each last changed.
@@ -614,9 +735,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let longest = app
         .shown
         .iter()
-        .map(|&i| {
+        .enumerate()
+        .map(|(row, &i)| {
             let t = &app.tickets[i];
-            t.id.len() + t.status.as_deref().unwrap_or("-").len() + t.title.chars().count() + 3
+            let tree = 2 * app.depth[row] + if app.kids[row] > 0 { 3 } else { 0 };
+            t.id.len()
+                + t.status.as_deref().unwrap_or("-").len()
+                + t.title.chars().count()
+                + 3
+                + tree
         })
         .max()
         .unwrap_or(0) as u16;
@@ -733,9 +860,21 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
     let items: Vec<ListItem> = app
         .shown
         .iter()
-        .map(|&i| {
+        .enumerate()
+        .map(|(row, &i)| {
             let t = &app.tickets[i];
             let status = t.status.as_deref();
+            // Children are indented under their parent; a parent shows
+            // whether its children are folded away.
+            let mut tree = "  ".repeat(app.depth[row]);
+            if app.kids[row] > 0 {
+                if app.folded.contains(&t.id) {
+                    tree.push_str(&format!("▸{} ", app.kids[row]));
+                } else {
+                    tree.push_str("▾ ");
+                }
+            }
+            let title_room = room.saturating_sub(tree.chars().count());
             let mut spans = name_spans(&app.shorts, &t.id);
             spans.push(Span::raw(" ".repeat(id_w - t.id.len() + 1)));
             spans.extend([
@@ -753,7 +892,8 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
                     )
                 })
                 .dark_gray(),
-                Span::raw(ellipsis(&t.title, room)),
+                Span::raw(tree).dark_gray(),
+                Span::raw(ellipsis(&t.title, title_room)),
             ]);
             ListItem::new(Line::from(spans))
         })
@@ -937,6 +1077,7 @@ fn draw_help(frame: &mut Frame) {
         ("/", "search names, titles and text"),
         ("f", "filter by status: open, all, then each"),
         ("t", "filter by kind"),
+        ("z", "fold or unfold a parent's children"),
         ("s", "pick a status (1–9 or Enter)"),
         ("] [", "next or previous status"),
         ("p", "pick a priority (1–9 or Enter)"),
@@ -1410,6 +1551,81 @@ mod tests {
             obsidian_url(Path::new("/Users/me/Mobile Documents/DCV-1 A: b.md")),
             "obsidian://open?path=/Users/me/Mobile%20Documents/DCV-1%20A%3A%20b.md"
         );
+    }
+
+    /// The fixture's tickets plus Delta, a child of Alpha, and Epsilon, a
+    /// child of Delta.
+    fn family() -> (tempfile::TempDir, App) {
+        let (dir, mut app) = app();
+        fs::write(
+            dir.path().join("DCV-nnnn Delta.md"),
+            "---\nid: DCV-nnnn\nstatus: todo\nkind: bug\ncreated: 2026-12-04T00:00:00Z\nparent: \"[[DCV-kkkk Alpha]]\"\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("DCV-oooo Epsilon.md"),
+            "---\nid: DCV-oooo\nstatus: doing\nkind: bug\ncreated: 2026-12-05T00:00:00Z\nparent: \"[[DCV-nnnn Delta]]\"\n---\n",
+        )
+        .unwrap();
+        app.reload().unwrap();
+        (dir, app)
+    }
+
+    #[test]
+    fn children_are_indented_under_their_parent() {
+        let (_d, mut app) = family();
+        // Epsilon is doing, so it would sort after Alpha's todo siblings,
+        // but it sits under Delta, which sits under Alpha.
+        assert_eq!(ids(&app), ["DCV-kkkk", "DCV-nnnn", "DCV-oooo", "DCV-llll"]);
+        let s = screen(&mut app);
+        assert!(s.contains("DCV-kkkk todo  ▾ Alpha"), "{s}");
+        assert!(s.contains("DCV-nnnn todo    ▾ Delta"), "{s}");
+        assert!(s.contains("DCV-oooo doing     Epsilon"), "{s}");
+        assert!(s.contains("DCV-llll doing Beta"), "{s}");
+    }
+
+    #[test]
+    fn a_child_whose_parent_is_filtered_out_stands_alone() {
+        let (_d, mut app) = family();
+        press(&mut app, "/epsilon\n");
+        assert_eq!(ids(&app), ["DCV-oooo"]);
+        let s = screen(&mut app);
+        assert!(s.contains("DCV-oooo doing Epsilon"), "{s}");
+    }
+
+    #[test]
+    fn z_folds_and_unfolds_a_parent() {
+        let (_d, mut app) = family();
+        press(&mut app, "z");
+        assert_eq!(ids(&app), ["DCV-kkkk", "DCV-llll"]);
+        assert!(screen(&mut app).contains("DCV-kkkk todo  ▸1 Alpha"));
+        press(&mut app, "z");
+        assert_eq!(ids(&app).len(), 4);
+        // On a ticket with no children, z folds its parent and selects it.
+        press(&mut app, "jjz");
+        assert_eq!(app.selected().unwrap().id, "DCV-nnnn");
+        assert_eq!(ids(&app), ["DCV-kkkk", "DCV-nnnn", "DCV-llll"]);
+        // A ticket to keep selected, such as one an undo brings back, opens
+        // the parents folded over it.
+        app.refilter(Some("DCV-oooo"));
+        assert_eq!(app.selected().unwrap().id, "DCV-oooo");
+        assert_eq!(ids(&app).len(), 4);
+    }
+
+    #[test]
+    fn a_loop_of_parents_still_shows_every_ticket() {
+        let (dir, mut app) = app();
+        for (me, parent) in [("pppp", "qqqq"), ("qqqq", "pppp")] {
+            fs::write(
+                dir.path().join(format!("DCV-{me} Loop.md")),
+                format!("---\nid: DCV-{me}\nstatus: todo\nkind: bug\nparent: DCV-{parent}\n---\n"),
+            )
+            .unwrap();
+        }
+        app.reload().unwrap();
+        let mut shown = ids(&app);
+        shown.sort();
+        assert_eq!(shown, ["DCV-kkkk", "DCV-llll", "DCV-pppp", "DCV-qqqq"]);
     }
 
     #[test]
