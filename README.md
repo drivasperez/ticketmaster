@@ -2,6 +2,18 @@
 
 Tickets as markdown notes, safe for several agents at once. The CLI is `tk`.
 
+## Install
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/drivasperez/ticketmaster/releases/latest/download/ticketmaster-installer.sh | sh
+```
+
+Pre-built binaries for macOS and Linux are on the
+[latest GitHub release](https://github.com/drivasperez/ticketmaster/releases/latest),
+and the site is [ticketmaster.drpz.xyz](https://ticketmaster.drpz.xyz).
+
+## Usage
+
 ```sh
 tk init --prefix DCV            # in the ticket folder: writes .tk.toml
 tk use ~/notes/dcv/Tickets      # in a repository: remember its ticket folder

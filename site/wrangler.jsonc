@@ -1,0 +1,13 @@
+{
+  "name": "ticketmaster",
+  "compatibility_date": "2025-09-30",
+  "assets": {
+    "directory": "./dist",
+  },
+  "routes": [
+    {
+      "pattern": "ticketmaster.drpz.xyz/*",
+      "zone_name": "drpz.xyz",
+    },
+  ],
+}

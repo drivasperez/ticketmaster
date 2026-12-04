@@ -36,6 +36,18 @@ changes tickets only through `Folder`, and its state and key handling are
 tested with ratatui's `TestBackend`. The agent instructions `tk skill`
 prints are `src/skill.md`.
 
+## Releases and the site
+
+Releases are built by [dist](https://axodotdev.github.io/cargo-dist/) from
+`dist-workspace.toml`: pushing a tag such as `v0.2.0` runs
+`.github/workflows/release.yml`, which puts the binaries and a shell
+installer on a GitHub release. Regenerate the workflow with `dist generate`
+after changing the config rather than editing it by hand. The site is
+`site/index.html`, built by `site/build.sh` (which fills in `{{VERSION}}`
+from Cargo.toml) and deployed to ticketmaster.drpz.xyz with `just
+deploy-site`. Keep `README.md`, `site/index.html` and `src/skill.md` up to
+date when commands or behaviour change.
+
 ## Build and test
 
 ```sh

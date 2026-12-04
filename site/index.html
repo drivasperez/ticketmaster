@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ticketmaster — tickets as markdown notes, for agents</title>
+    <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+    <link rel="icon" type="image/x-icon" href="favicon.ico" />
+    <link rel="icon" type="image/png" sizes="16x16" href="favicon-16x16.png" />
+    <link rel="icon" type="image/png" sizes="32x32" href="favicon-32x32.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png" />
+    <link rel="manifest" href="site.webmanifest" />
+    <meta
+      name="description"
+      content="ticketmaster (tk) keeps tickets as markdown notes in a folder, such as an Obsidian vault, and makes them safe for several coding agents to claim and edit at once."
+    />
+    <style>
+      @font-face {
+        font-family: "Berkeley Mono";
+        src: url("fonts/BerkeleyMonoVariable-Regular.woff2") format("woff2-variations");
+        font-style: normal;
+        font-weight: 100 700;
+        font-display: swap;
+      }
+
+      @font-face {
+        font-family: "Berkeley Mono";
+        src: url("fonts/BerkeleyMonoVariable-Italic.woff2") format("woff2-variations");
+        font-style: italic;
+        font-weight: 100 700;
+        font-display: swap;
+      }
+
+      :root {
+        --fg: hsl(0, 0%, 10%);
+        --bg: hsl(60, 100%, 99%);
+        --dim: hsl(0, 0%, 33%);
+        --accent: hsl(0, 0%, 10%);
+        --code-bg: hsl(50, 20%, 93%);
+        --border: hsl(0, 0%, 80%);
+        --hl: hsl(300, 60%, 35%);
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --fg: hsl(0, 0%, 83%);
+          --bg: hsl(0, 0%, 10%);
+          --dim: hsl(0, 0%, 60%);
+          --accent: hsl(0, 0%, 83%);
+          --code-bg: hsl(0, 0%, 16%);
+          --border: hsl(0, 0%, 27%);
+          --hl: hsl(300, 60%, 72%);
+        }
+      }
+
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+
+      body {
+        font-family: "Berkeley Mono", "SF Mono", "Menlo", "Consolas", monospace;
+        font-size: 13px;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+        line-height: 1.5;
+        color: var(--fg);
+        background: var(--bg);
+        max-width: 72ch;
+        padding: 2rem 1.5rem;
+        font-weight: 100;
+      }
+
+      h1 {
+        font-size: 14px;
+        font-weight: bold;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        margin-bottom: 1.5rem;
+      }
+
+      h2 {
+        font-size: 14px;
+        font-weight: bold;
+        margin-top: 2rem;
+        margin-bottom: 0.75rem;
+      }
+
+      p {
+        margin-bottom: 0.75rem;
+      }
+
+      a {
+        color: var(--fg);
+      }
+
+      code {
+        background: var(--code-bg);
+        padding: 0.1em 0.3em;
+        font-family: inherit;
+        font-size: inherit;
+      }
+
+      .pre-wrap {
+        display: grid;
+        margin-bottom: 0.75rem;
+      }
+
+      .pre-wrap pre,
+      .pre-wrap .copy-overlay {
+        grid-area: 1 / 1;
+      }
+
+      .pre-wrap pre {
+        margin-bottom: 0;
+      }
+
+      pre {
+        background: var(--code-bg);
+        padding: 0.75rem 1rem;
+        overflow-x: auto;
+        border: 1px solid var(--border);
+      }
+
+      .term b {
+        font-weight: 700;
+        color: var(--hl);
+      }
+
+      .term .p,
+      .term i {
+        font-style: normal;
+        color: var(--dim);
+      }
+
+      .hello-robot {
+        display: grid;
+        place-items: center;
+      }
+      .hello-robot pre {
+        background: none;
+        border: none;
+        padding: 0px;
+        line-height: 1.2;
+        overflow: hidden;
+      }
+
+      .copy-overlay {
+        position: relative;
+        pointer-events: none;
+      }
+
+      .copy-btn {
+        position: absolute;
+        top: 0.35rem;
+        right: 0.35rem;
+        pointer-events: auto;
+        display: flex;
+        align-items: center;
+        gap: 0.3em;
+        padding: 0.2em 0.5em;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        color: var(--dim);
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 400;
+        cursor: pointer;
+        opacity: 0;
+        transition:
+          opacity 0.15s,
+          color 0.15s,
+          border-color 0.15s;
+        user-select: none;
+      }
+
+      .pre-wrap:hover .copy-btn,
+      .copy-btn:focus {
+        opacity: 1;
+      }
+
+      .copy-btn:hover {
+        color: var(--fg);
+        border-color: var(--dim);
+      }
+
+      .copy-btn.copied {
+        color: var(--fg);
+        opacity: 1;
+      }
+
+      pre code {
+        background: none;
+        padding: 0;
+      }
+
+      .screenshot {
+        max-width: 100%;
+        height: auto;
+        border: 1px solid var(--border);
+        border-radius: 4px;
+      }
+
+      .dim {
+        color: var(--dim);
+      }
+
+      .section {
+        margin-bottom: 1.5rem;
+      }
+
+      dl {
+        margin-bottom: 0.75rem;
+      }
+
+      dt {
+        font-weight: bold;
+      }
+
+      dd {
+        margin-left: 2ch;
+        margin-bottom: 0.5rem;
+      }
+
+      hr {
+        border: none;
+        border-top: 1px solid var(--border);
+        margin: 2rem 0;
+      }
+    </style>
+  </head>
+
+  <body>
+    <h1>tk(1) <span class="dim">— ticketmaster</span></h1>
+
+    <div class="section">
+      <h2>NAME</h2>
+      <p>tk — tickets as markdown notes, safe for several agents at once</p>
+    </div>
+
+    <div class="section">
+      <h2>DESCRIPTION</h2>
+      <p>
+        I keep my notes in <a href="https://obsidian.md/">Obsidian</a>, and I wanted my tickets
+        there too: one markdown note per ticket, with its status and kind in front matter, that I
+        can read and edit like any other note. That works until a few coding agents are filing and
+        updating tickets at the same time. Two of them pick the same next number, or one rewrites a
+        note while another is halfway through adding to it.
+      </p>
+      <p>
+        tk is the CLI that makes that folder safe to share. Every change happens under a lock on
+        the folder and replaces the note in one step, so concurrent writers never lose each
+        other's edits and a reader never sees half a note. Edits touch only the front-matter lines
+        they change; the prose stays byte for byte as it was. There's no database or index: the
+        notes are the data, and Obsidian, your editor and tk all read the same files.
+      </p>
+      <p>
+        A ticket's name is the folder's prefix and four random letters from
+        <a href="https://jj-vcs.github.io/jj/">jj</a>'s change-ID alphabet, such as
+        <code>APP-mvmp</code>, so no two writers need to agree on a counter. As jj does, tk shows
+        names without the prefix inside their folder and highlights the shortest prefix that
+        names each one, which any command accepts.
+      </p>
+      <p>
+        Agents claim a ticket before starting on it, leave timestamped notes as they go, and ask
+        <code>tk ready</code> what's next. <code>tk ui</code> is a terminal viewer for the rest of
+        us, and <code>tk ui --watch</code> a dashboard to leave open while they work.
+      </p>
+    </div>
+
+    <div class="section">
+      <pre class="term"><code><span class="p">$</span> tk list
+<b>kr</b>yu  todo  feature  Export a report as CSV
+<b>kt</b>vt  todo  bug      Retry on a flaky upload
+<b>m</b>vmp  todo  bug      Login redirect drops the return path
+<b>r</b>soy  todo  feature  Dark mode for the settings page
+<b>y</b>vsx  todo  design   How should drafts be shared
+<span class="p">$</span> TK_AS=claude-1 tk claim kr
+kryu claimed by claude-1: ~/notes/app/Tickets/APP-kryu Export a report as CSV.md
+<span class="p">$</span> tk claims
+<b>kr</b>yu  claude-1  2026-12-04T12:42:03Z  Export a report as CSV
+      <i>last note: 2026-12-04 12:42Z claude-1: On it</i></code></pre>
+    </div>
+
+    <div class="section">
+      <h2>INSTALL</h2>
+
+      <p>Shell installer (macOS and Linux):</p>
+      <pre data-copyable="true"><code>curl --proto '=https' --tlsv1.2 -LsSf
+    https://github.com/drivasperez/ticketmaster/releases/download/v{{VERSION}}/ticketmaster-installer.sh | sh</code></pre>
+
+      <p>
+        Pre-built binaries are available on the
+        <a href="https://github.com/drivasperez/ticketmaster/releases/latest">latest GitHub release</a>.
+      </p>
+    </div>
+
+    <div class="section">
+      <h2>SETUP</h2>
+      <p>Make a folder a ticket folder. It can be anywhere, such as inside a vault:</p>
+      <pre data-copyable="true"><code>tk init --prefix APP</code></pre>
+      <p>
+        That writes <code>.tk.toml</code>, which lists the folder's statuses, kinds, tags and an
+        optional footer for new tickets. Then, in the repository the tickets are about, record
+        where they live so tk finds them from anywhere inside it:
+      </p>
+      <pre data-copyable="true"><code>tk use ~/notes/app/Tickets</code></pre>
+      <p>
+        <code>tk skill</code> prints instructions for agents. To start each Claude Code session
+        with a summary of the work, run <code>tk prime</code> from a <code>SessionStart</code>
+        hook; <code>tk prime --hook</code> prints the settings to add. It prints nothing outside a
+        ticket folder, so the hook stays quiet in other projects.
+      </p>
+    </div>
+
+    <div class="section">
+      <h2>AGENTS</h2>
+      <p>
+        <code>tk claim ID --as NAME</code> (or <code>TK_AS</code>) marks a ticket as being worked
+        on and fails, with exit code 3, if someone else holds it or it waits on an open blocker.
+        Anyone may release anyone's claim, so work held by an agent that died can be picked up
+        again, and <code>tk doctor</code> points out claims that have gone quiet.
+      </p>
+      <p>
+        <code>tk ready</code> lists what to pick up next: open tickets past draft, unclaimed, with
+        their blockers closed and no open children. A ticket marked <code>draft</code> stays out of
+        it, which is where questions for a human go. Blockers and parents are Obsidian links in
+        front matter, so the graph view shows them too.
+      </p>
+      <p>
+        Every command is non-interactive, and those that print data take <code>--json</code>.
+        Exit codes are 0 for fine, 1 for problems found, 2 for a mistake and 3 for a refused
+        claim.
+      </p>
+    </div>
+
+    <div class="section">
+      <h2>USAGE</h2>
+      <dl>
+        <dt>tk new &lt;title&gt; --kind &lt;kind&gt;</dt>
+        <dd>Make a ticket, from the kind's template if the folder has one</dd>
+
+        <dt>tk list</dt>
+        <dd>Open tickets; <code>--status</code>, <code>--kind</code>, <code>--mine</code> and <code>--parent</code> narrow it</dd>
+
+        <dt>tk show &lt;id&gt;</dt>
+        <dd>Print a ticket, with its blockers, what it blocks and its children</dd>
+
+        <dt>tk set &lt;id&gt; status=done</dt>
+        <dd>Set front-matter fields</dd>
+
+        <dt>tk note &lt;id&gt; &lt;text&gt;</dt>
+        <dd>Add a timestamped note to the ticket's Notes section</dd>
+
+        <dt>tk ready</dt>
+        <dd>Open tickets to pick up</dd>
+
+        <dt>tk blocked</dt>
+        <dd>Open tickets waiting on an open blocker, and what they wait on</dd>
+
+        <dt>tk block &lt;ticket&gt; &lt;blocker&gt;</dt>
+        <dd>Record that the blocker must close first; <code>tk unblock</code> undoes it</dd>
+
+        <dt>tk claim &lt;id&gt;</dt>
+        <dd>Claim a ticket to work on it</dd>
+
+        <dt>tk release &lt;id&gt;</dt>
+        <dd>Let go of a claim, anyone's, noting who released it</dd>
+
+        <dt>tk claims</dt>
+        <dd>Who holds what, since when, and their last note</dd>
+
+        <dt>tk prime</dt>
+        <dd>A short summary of the work for an agent's context</dd>
+
+        <dt>tk ui [--watch]</dt>
+        <dd>Browse and change tickets in the terminal, or watch them as a dashboard</dd>
+
+        <dt>tk doctor [--fix]</dt>
+        <dd>Report duplicate names, broken links, stale claims and other problems; <code>--fix</code> gives duplicates and unnamed notes fresh names and updates links to them</dd>
+
+        <dt>tk adopt &lt;note&gt;</dt>
+        <dd>Move a note from elsewhere into the folder as a ticket</dd>
+
+        <dt>tk skill</dt>
+        <dd>Print the instructions for agents</dd>
+      </dl>
+    </div>
+
+    <hr />
+
+    <p class="dim">
+      ticketmaster {{VERSION}} —
+      <a href="https://github.com/drivasperez/ticketmaster">source</a> —
+      <a href="https://github.com/drivasperez/ticketmaster/releases/latest">releases</a>
+    </p>
+
+    <script>
+      var COPY_ICON =
+        '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="5" y="5" width="9" height="10" rx="1" stroke="currentColor" stroke-width="1.5"/><path d="M11 5V3a1 1 0 0 0-1-1H3a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h2" stroke="currentColor" stroke-width="1.5"/></svg>copy';
+      var CHECK_ICON =
+        '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 8.5l4 4 7-8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>copied';
+
+      document.querySelectorAll("pre").forEach(function (pre) {
+        if (!pre.dataset.copyable) return;
+        var wrap = document.createElement("div");
+        wrap.className = "pre-wrap";
+        pre.parentNode.insertBefore(wrap, pre);
+        wrap.appendChild(pre);
+
+        var overlay = document.createElement("div");
+        overlay.className = "copy-overlay";
+
+        var btn = document.createElement("button");
+        btn.className = "copy-btn";
+        btn.setAttribute("aria-label", "Copy to clipboard");
+        btn.innerHTML = COPY_ICON;
+        btn.addEventListener("click", function () {
+          var code = pre.querySelector("code") || pre;
+          var text = code.textContent.replace(/\s*\n\s*/g, " ").trim();
+          navigator.clipboard.writeText(text).then(function () {
+            btn.classList.add("copied");
+            btn.innerHTML = CHECK_ICON;
+            setTimeout(function () {
+              btn.classList.remove("copied");
+              btn.innerHTML = COPY_ICON;
+            }, 2000);
+          });
+        });
+
+        overlay.appendChild(btn);
+        wrap.appendChild(overlay);
+      });
+    </script>
+  </body>
+</html>
