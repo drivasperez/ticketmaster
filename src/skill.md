@@ -35,7 +35,9 @@ tk claim DCV-kqzv --as claude-2 # take it before starting (or TK_AS); fails if s
                                 # it or it waits on an open blocker (--force claims it anyway)
 tk release DCV-kqzv --as claude-2  # let go of one you stop working on; doing goes back to new
 tk set DCV-kqzv assignee=claude-2  # offer a ticket to claude-2 without claiming it for them
-tk ready --mine --as claude-2   # ready tickets plus those offered to you
+tk ready --mine --as claude-2   # ready tickets plus those offered to you, your queue first
+tk queue DCV-kqzv DCV-lmxt      # line these up to take next, in order (--at 1 puts them first)
+tk queue                        # print your queue
 tk list --mine --as claude-2    # the tickets assigned to you, held or offered
 tk block DCV-lmxt DCV-kqzv      # DCV-kqzv must close before DCV-lmxt can start
 tk unblock DCV-lmxt DCV-kqzv
@@ -111,6 +113,16 @@ with exit code 3; pick another. To offer a ticket, as a triage agent does,
 set `assignee` with `tk set ID assignee=NAME`, and withdraw the offer with
 `tk release`. `tk doctor` reports an offer nobody took within `stale_claim`.
 
+The tickets offered to you are your queue, in order. When you plan to do
+several tickets, queue them with `tk queue A B C` rather than claiming
+them all: they're reserved for you as offers, and the user sees the plan in
+`tk ui`. Claim each one only when you start on it, taking the first ready
+one from `tk ready --mine`, which lists your queue first. `--at N` puts
+tickets at a place, and queueing a ticket already in the queue moves it.
+`tk release` takes one out. Queueing a ticket someone else holds or that's
+offered to someone else fails with exit code 3. Don't queue more than you
+mean to do soon, since queued tickets are hidden from other agents.
+
 ## Waiting for work
 
 When there's nothing for you, don't poll by hand: run `tk wait` as a
@@ -126,8 +138,8 @@ sets a priority (where the folder has them) and offers it to a worker with
 user. Then it waits again.
 
 A worker sets `TK_AS`, then waits with `tk wait --mine --unclaimed` for an
-offer, or `tk wait --ready --mine` for an offer or any ready ticket. It
-claims one with `tk claim` (exit code 3 means someone was quicker: wait
+offer, or `tk wait --ready --mine` for an offer or any ready ticket, its
+queue listed first. It claims the first one with `tk claim` (exit code 3 means someone was quicker: wait
 again), does the work, notes what changed, sets the ticket done and waits
 again.
 

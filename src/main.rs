@@ -7,8 +7,8 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 use ticketmaster::config::{self, Config, Folders};
 use ticketmaster::folder::{
-    Blockers, Claim, Fix, Folder, NOTE_AUTHOR, NewTicket, Offers, REFUSED_EXIT, Refused, Scope,
-    Steal, Template, Ticket,
+    Blockers, Claim, Fix, Folder, NOTE_AUTHOR, NewTicket, Offers, Place, REFUSED_EXIT, Refused,
+    Scope, Steal, Template, Ticket,
 };
 use ticketmaster::id;
 use ticketmaster::short::{Color, Shorts};
@@ -192,6 +192,22 @@ enum Command {
         #[arg(long = "as", env = "TK_AS")]
         author: Option<String>,
     },
+    /// Put tickets in your queue of what you'll take next, in order, or
+    /// print the queue; a ticket held by or offered to someone else is
+    /// refused with exit code 3
+    Queue {
+        /// Tickets to queue, in the order you'll take them; already queued
+        /// ones move. None: print the queue
+        tickets: Vec<String>,
+        /// Put them at this place, 1 first, instead of at the end
+        #[arg(long, requires = "tickets", value_parser = clap::value_parser!(u32).range(1..))]
+        at: Option<u32>,
+        /// Whose queue, such as claude-2
+        #[arg(long = "as", env = "TK_AS")]
+        author: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Open claimed tickets: who holds each, since when, and the last note
     Claims {
         #[arg(long)]
@@ -298,7 +314,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let folder = std::fs::canonicalize(&folder)
                 .with_context(|| format!("can't find {}", folder.display()))?;
             Config::read(&folder)?;
-            let here = config::repo_root(&cwd).unwrap_or(cwd.clone());
+            let here = config::use_root(&cwd);
             let Some(path) = folders_path else {
                 bail!("can't find a config directory (no HOME)");
             };
@@ -605,6 +621,24 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 r.from,
                 r.ticket.status.as_deref().unwrap_or("-")
             );
+        }
+        Command::Queue {
+            tickets,
+            at,
+            author,
+            json,
+        } => {
+            let folder = open()?;
+            let Some(author) = author.filter(|a| !a.trim().is_empty()) else {
+                bail!("say whose queue it is with --as NAME or TK_AS");
+            };
+            let queue = if tickets.is_empty() {
+                folder.queue_of(author.trim())?
+            } else {
+                let place = at.map_or(Place::End, |n| Place::At(n as usize));
+                folder.enqueue(&tickets, &author, place)?
+            };
+            print_tickets(&queue, &folder, json)?;
         }
         Command::Claims { json } => {
             let folder = open()?;

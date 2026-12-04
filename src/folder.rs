@@ -35,8 +35,14 @@ pub struct Ticket {
     pub assignee: Option<String>,
     /// When it was claimed, as `tk claim` wrote it.
     pub claimed: Option<String>,
+    /// Its place in its assignee's queue, 1 first, while it's offered to
+    /// them: front matter's `queue`.
+    pub queue: Option<u32>,
     pub path: PathBuf,
 }
+
+/// The front-matter field holding a ticket's place in its assignee's queue.
+pub const QUEUE: &str = "queue";
 
 /// What a note without an author is told.
 pub const NOTE_AUTHOR: &str = "say who is writing the note with --as NAME or TK_AS";
@@ -56,6 +62,15 @@ pub enum Steal {
 pub enum Blockers {
     Refuse,
     Ignore,
+}
+
+/// Where `enqueue` puts tickets in a queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// After everything already queued.
+    End,
+    /// At this place, 1 first; past the end means at the end.
+    At(usize),
 }
 
 /// Whether `claim` may take a ticket offered to another agent.
@@ -255,6 +270,12 @@ pub enum Problem {
         path: PathBuf,
         status: String,
     },
+    /// A ticket with a place in a queue that isn't offered to anyone: it's
+    /// claimed, closed or has no assignee, so the place means nothing.
+    StrayQueue {
+        path: PathBuf,
+        queue: String,
+    },
 }
 
 impl std::fmt::Display for Problem {
@@ -335,6 +356,11 @@ impl std::fmt::Display for Problem {
             Problem::ClosedClaim { path, status } => write!(
                 f,
                 "{}: {status} but still has `claimed` (`tk doctor --fix` clears it)",
+                name(path)
+            ),
+            Problem::StrayQueue { path, queue } => write!(
+                f,
+                "{}: has queue {queue} but isn't offered to anyone (`tk set ID queue=` removes it)",
                 name(path)
             ),
         }
@@ -707,6 +733,9 @@ impl Folder {
                 "status" => self.config.check_status(value)?,
                 "kind" => self.config.check_kind(value)?,
                 "priority" => self.config.check_priority(value)?,
+                QUEUE if !value.parse::<u32>().is_ok_and(|n| n > 0) => {
+                    bail!("queue is a place in a queue, 1 first, not {value:?}")
+                }
                 "parent" => {
                     let link = self.parent_value(&ticket, value)?;
                     changes.last_mut().expect("pushed above").to = Some(link.clone());
@@ -726,18 +755,32 @@ impl Folder {
             }
             text = note::set_field(&text, key, value);
         }
-        // Closing a ticket ends its claim; `assignee` stays as a record of
-        // who did the work.
-        if fields.iter().any(|(k, _)| k == "status")
+        // Closing a ticket ends its claim and takes it out of its queue;
+        // `assignee` stays as a record of who did the work.
+        let closed = fields.iter().any(|(k, _)| k == "status")
             && self
                 .config
-                .is_closed(note::field(&text, "status").as_deref())
-            && let Some(claimed) = note::field(&text, "claimed")
-        {
+                .is_closed(note::field(&text, "status").as_deref());
+        if closed && let Some(claimed) = note::field(&text, "claimed") {
             text = note::remove_field(&text, "claimed");
             changes.push(FieldChange {
                 field: "claimed".into(),
                 from: Some(claimed),
+                to: None,
+            });
+        }
+        // A place in one agent's queue means nothing in another's, so
+        // handing the ticket to someone else, unless the same call places
+        // it, takes it out.
+        let reassigned = note::field(&text, "assignee") != ticket.assignee
+            && !fields.iter().any(|(k, _)| k == QUEUE);
+        if (closed || reassigned)
+            && let Some(place) = note::field(&text, QUEUE)
+        {
+            text = note::remove_field(&text, QUEUE);
+            changes.push(FieldChange {
+                field: QUEUE.into(),
+                from: Some(place),
                 to: None,
             });
         }
@@ -978,6 +1021,15 @@ impl Folder {
                 path: t.path.clone(),
                 status: t.status.clone().unwrap_or_default(),
             });
+        }
+        for t in tickets.iter().filter(|t| !self.is_offered(t)) {
+            let text = fs::read_to_string(&t.path)?;
+            if let Some(queue) = note::field(&text, QUEUE) {
+                problems.push(Problem::StrayQueue {
+                    path: t.path.clone(),
+                    queue,
+                });
+            }
         }
         problems.sort_by_key(|p| match p {
             Problem::Duplicate { .. } => 0,
@@ -1227,13 +1279,120 @@ impl Folder {
 
     /// The tickets `is_ready_for` accepts for `me`, in list order: what's
     /// unassigned and ready, and what's offered to `me`.
+    /// `me`'s queue comes first, in its order.
     pub fn ready_for(&self, me: Option<&str>) -> anyhow::Result<Vec<Ticket>> {
         let all = self.list(Scope::All)?;
-        Ok(all
+        let mut ready: Vec<Ticket> = all
             .iter()
             .filter(|t| self.is_ready_for(t, &all, me))
             .cloned()
-            .collect())
+            .collect();
+        if let Some(me) = me {
+            self.mine_first(&mut ready, me);
+        }
+        Ok(ready)
+    }
+
+    /// Moves `me`'s tickets to the front of `tickets`, which are in list
+    /// order: those `me` holds, then `me`'s queue in its order, then the
+    /// rest as they were.
+    pub fn mine_first(&self, tickets: &mut [Ticket], me: &str) {
+        tickets.sort_by_key(|t| self.mine_rank(t, me));
+    }
+
+    /// Where `mine_first` puts a ticket: what `me` holds, then `me`'s
+    /// queue by place, those with no place (offered with `tk set`) last,
+    /// then everything else.
+    pub fn mine_rank(&self, t: &Ticket, me: &str) -> (u8, u32) {
+        if t.assignee.as_deref() != Some(me) {
+            (3, 0)
+        } else if self.is_claimed(t) {
+            (0, 0)
+        } else if self.is_offered(t) {
+            t.queue.map_or((2, 0), |n| (1, n))
+        } else {
+            (3, 0)
+        }
+    }
+
+    /// `name`'s queue: the open tickets offered to `name`, by place, then
+    /// those with no place in list order.
+    pub fn queue_of(&self, name: &str) -> anyhow::Result<Vec<Ticket>> {
+        let mut queue: Vec<Ticket> = self
+            .list(Scope::Open)?
+            .into_iter()
+            .filter(|t| self.is_offered(t) && t.assignee.as_deref() == Some(name))
+            .collect();
+        self.mine_first(&mut queue, name);
+        Ok(queue)
+    }
+
+    /// Puts tickets in `name`'s queue at `place`, in the order given,
+    /// moving any already there, and numbers the whole queue from 1 again.
+    /// A ticket that isn't offered to `name` yet is offered to them. Fails,
+    /// changing nothing, if a ticket is closed or `name` holds it, and
+    /// with `Refused` if someone else holds it or it's offered to someone
+    /// else. Returns the queue.
+    pub fn enqueue(
+        &self,
+        references: &[String],
+        name: &str,
+        place: Place,
+    ) -> anyhow::Result<Vec<Ticket>> {
+        let name = signer(name, "say whose queue it is with --as NAME or TK_AS")?;
+        let _lock = Lock::take(&self.dir)?;
+        let mut picked: Vec<Ticket> = Vec::new();
+        for reference in references {
+            let t = self.find(reference)?;
+            let bare = self.config.bare(&t.id);
+            if self.config.is_closed(t.status.as_deref()) {
+                bail!(
+                    "{bare} is {}; only open tickets can be queued",
+                    t.status.as_deref().unwrap_or("closed")
+                );
+            }
+            match t.assignee.as_deref() {
+                Some(holder) if self.is_claimed(&t) && holder == name => {
+                    bail!(
+                        "{bare} is already claimed by {name}; a queue holds what you'll take next"
+                    )
+                }
+                Some(holder) if self.is_claimed(&t) => {
+                    return Err(Refused(format!(
+                        "{bare} is claimed by {holder}; pick another with `tk ready`"
+                    ))
+                    .into());
+                }
+                Some(offered) if offered != name => {
+                    return Err(Refused(format!(
+                        "{bare} is offered to {offered}; pick another with `tk ready`"
+                    ))
+                    .into());
+                }
+                _ => {}
+            }
+            if !picked.iter().any(|p| p.id == t.id) {
+                picked.push(t);
+            }
+        }
+        let mut queue = self.queue_of(name)?;
+        queue.retain(|t| !picked.iter().any(|p| p.id == t.id));
+        let at = match place {
+            Place::End => queue.len(),
+            Place::At(n) => n.saturating_sub(1).min(queue.len()),
+        };
+        queue.splice(at..at, picked);
+        for (n, t) in queue.iter().enumerate() {
+            let n = u32::try_from(n + 1)?;
+            if t.assignee.as_deref() == Some(name) && t.queue == Some(n) {
+                continue;
+            }
+            let mut text = fs::read_to_string(&t.path)?;
+            text = note::set_field(&text, "assignee", name);
+            text = note::set_field(&text, QUEUE, &n.to_string());
+            replace_note(&t.path, &text)?;
+        }
+        self.queue_of(name)
     }
 
     /// Open tickets with an open blocker, each with those blockers.
@@ -1404,6 +1563,7 @@ impl Folder {
         text = note::set_field(&text, "status", self.config.claimed_status());
         text = note::set_field(&text, "assignee", name);
         text = note::set_field(&text, "claimed", &now());
+        text = note::remove_field(&text, QUEUE);
         if let Some(holder) = &from {
             let entry = note::note_entry(stamp, name, &format!("Took this over from {holder}."));
             text = note::add_note(&text, &entry, &self.footer_heading());
@@ -1439,6 +1599,7 @@ impl Folder {
         }
         text = note::remove_field(&text, "assignee");
         text = note::remove_field(&text, "claimed");
+        text = note::remove_field(&text, QUEUE);
         let what = if self.is_offered(&ticket) {
             format!("Offer to {holder} withdrawn by {by}.")
         } else {
@@ -1615,6 +1776,7 @@ pub fn read_ticket(path: &Path, text: &str) -> Option<Ticket> {
             .collect(),
         assignee: note::field(text, "assignee"),
         claimed: note::field(text, "claimed"),
+        queue: note::field(text, QUEUE).and_then(|q| q.parse().ok()),
         path: path.to_owned(),
     })
 }
@@ -3797,15 +3959,167 @@ mod tests {
         );
         assert_eq!(names(&folder.ready().unwrap()), ["DCV-kkkk"]);
         assert_eq!(names(&folder.ready_for(Some("w1")).unwrap()), ["DCV-kkkk"]);
+        // What's offered to w2 comes first: it's w2's queue.
         assert_eq!(
             names(&folder.ready_for(Some("w2")).unwrap()),
-            ["DCV-kkkk", "DCV-llll"]
+            ["DCV-llll", "DCV-kkkk"]
         );
         let t = folder.find("llll").unwrap();
         assert!(folder.is_offered(&t) && !folder.is_claimed(&t));
         let claims = folder.claims().unwrap();
         let held: Vec<&str> = claims.iter().map(|c| c.ticket.id.as_str()).collect();
         assert_eq!(held, ["DCV-nnnn"]);
+    }
+
+    #[test]
+    fn enqueue_offers_tickets_in_order_and_moves_queued_ones() {
+        let (_d, folder) = folder();
+        for name in ["DCV-kkkk K", "DCV-llll L", "DCV-mmmm M", "DCV-nnnn N"] {
+            ticket(&folder, name, "todo", "");
+        }
+        let q = |refs: &[&str], place| {
+            let refs: Vec<String> = refs.iter().map(|r| r.to_string()).collect();
+            let queue = folder.enqueue(&refs, "w1", place).unwrap();
+            queue.into_iter().map(|t| t.id).collect::<Vec<_>>()
+        };
+        assert_eq!(q(&["mm", "kk"], Place::End), ["DCV-mmmm", "DCV-kkkk"]);
+        assert_eq!(
+            q(&["nn"], Place::At(1)),
+            ["DCV-nnnn", "DCV-mmmm", "DCV-kkkk"]
+        );
+        // Queueing one already there moves it; a place past the end is the
+        // end; a ticket named twice goes in once.
+        assert_eq!(
+            q(&["nn", "ll", "nn"], Place::At(9)),
+            ["DCV-mmmm", "DCV-kkkk", "DCV-nnnn", "DCV-llll"]
+        );
+        let t = folder.find("nnnn").unwrap();
+        assert_eq!((t.assignee.as_deref(), t.queue), (Some("w1"), Some(3)));
+        assert!(folder.is_offered(&t));
+        // Only the queue's front-matter lines change.
+        let text = fs::read_to_string(&t.path).unwrap();
+        assert!(text.contains("assignee: w1\nqueue: 3\n"), "{text}");
+        assert_eq!(
+            names(&folder.queue_of("w1").unwrap()),
+            ["DCV-mmmm", "DCV-kkkk", "DCV-nnnn", "DCV-llll"]
+        );
+        // Others don't see w1's queue as ready; w1 sees it first, in order.
+        assert!(folder.ready_for(Some("w2")).unwrap().is_empty());
+        assert_eq!(
+            names(&folder.ready_for(Some("w1")).unwrap()),
+            ["DCV-mmmm", "DCV-kkkk", "DCV-nnnn", "DCV-llll"]
+        );
+    }
+
+    #[test]
+    fn enqueue_refuses_what_others_have_and_changes_nothing() {
+        let (_d, folder) = folder();
+        ticket(&folder, "DCV-kkkk Free", "todo", "");
+        ticket(&folder, "DCV-llll Offered", "todo", "assignee: w2\n");
+        ticket(
+            &folder,
+            "DCV-mmmm Held",
+            "doing",
+            "assignee: w2\nclaimed: 2026-12-04T00:00:00Z\n",
+        );
+        ticket(&folder, "DCV-nnnn Done", "done", "");
+        let before = fs::read_to_string(folder.find("kkkk").unwrap().path).unwrap();
+        for (other, says) in [("ll", "offered to w2"), ("mm", "claimed by w2")] {
+            let err = folder
+                .enqueue(&["kk".into(), other.into()], "w1", Place::End)
+                .unwrap_err();
+            assert!(err.downcast_ref::<Refused>().is_some(), "{err}");
+            assert!(err.to_string().contains(says), "{err}");
+        }
+        let err = folder
+            .enqueue(&["nn".into()], "w1", Place::End)
+            .unwrap_err();
+        assert!(err.downcast_ref::<Refused>().is_none(), "{err}");
+        assert!(err.to_string().contains("only open tickets"), "{err}");
+        let err = folder
+            .enqueue(&["mm".into()], "w2", Place::End)
+            .unwrap_err();
+        assert!(err.to_string().contains("already claimed by w2"), "{err}");
+        let after = fs::read_to_string(folder.find("kkkk").unwrap().path).unwrap();
+        assert_eq!(before, after);
+        // An offer made with `tk set` is in the queue, after placed ones,
+        // and gets a place when the queue is numbered again.
+        assert_eq!(
+            names(&folder.enqueue(&["kk".into()], "w2", Place::End).unwrap()),
+            ["DCV-llll", "DCV-kkkk"]
+        );
+        assert_eq!(folder.find("llll").unwrap().queue, Some(1));
+    }
+
+    #[test]
+    fn claiming_releasing_closing_or_reassigning_leaves_the_queue() {
+        let (_d, folder) = folder();
+        for name in ["DCV-kkkk K", "DCV-llll L", "DCV-mmmm M", "DCV-nnnn N"] {
+            ticket(&folder, name, "todo", "");
+        }
+        let all = ["kk", "ll", "mm", "nn"].map(String::from);
+        folder.enqueue(&all, "w1", Place::End).unwrap();
+        folder
+            .claim(
+                "kk",
+                "w1",
+                Steal::No,
+                Blockers::Refuse,
+                Offers::Respect,
+                "T",
+            )
+            .unwrap();
+        folder.release("ll", "w1", "T").unwrap();
+        folder
+            .set("mm", &[("status".into(), "done".into())])
+            .unwrap();
+        let set = folder
+            .set("nn", &[("assignee".into(), "w2".into())])
+            .unwrap();
+        assert!(
+            set.changes
+                .iter()
+                .any(|c| c.field == QUEUE && c.to.is_none())
+        );
+        for t in ["kk", "ll", "mm", "nn"] {
+            let t = folder.find(t).unwrap();
+            let text = fs::read_to_string(&t.path).unwrap();
+            assert!(!text.contains("queue:"), "{text}");
+        }
+        assert!(folder.queue_of("w1").unwrap().is_empty());
+        assert!(
+            folder
+                .problems()
+                .unwrap()
+                .iter()
+                .all(|p| !matches!(p, Problem::StrayQueue { .. }))
+        );
+    }
+
+    #[test]
+    fn set_checks_a_queue_place_and_doctor_reports_a_stray_one() {
+        let (_d, folder) = folder();
+        ticket(&folder, "DCV-kkkk Offered", "todo", "assignee: w1\n");
+        ticket(&folder, "DCV-llll Unassigned", "todo", "queue: 2\n");
+        for bad in ["0", "first", "-1"] {
+            let err = folder.set("kk", &[(QUEUE.into(), bad.into())]).unwrap_err();
+            assert!(err.to_string().contains("place in a queue"), "{err}");
+        }
+        folder.set("kk", &[(QUEUE.into(), "4".into())]).unwrap();
+        assert_eq!(folder.find("kk").unwrap().queue, Some(4));
+        let stray: Vec<String> = folder
+            .problems()
+            .unwrap()
+            .iter()
+            .filter(|p| matches!(p, Problem::StrayQueue { .. }))
+            .map(|p| p.to_string())
+            .collect();
+        assert_eq!(
+            stray,
+            [
+                "DCV-llll Unassigned.md: has queue 2 but isn't offered to anyone (`tk set ID queue=` removes it)"
+            ]
+        );
     }
 
     #[test]

@@ -143,7 +143,8 @@ impl Query {
         }
     }
 
-    /// The tickets in the folder that match, in list order. Notes that
+    /// The tickets in the folder that match, in list order but with
+    /// `mine`'s first (as `Folder::mine_first` puts them). Notes that
     /// can't be read are skipped, as everywhere.
     pub fn matches(&self, folder: &Folder) -> anyhow::Result<Vec<Ticket>> {
         let all = folder.list(Scope::All)?;
@@ -187,7 +188,13 @@ impl Query {
             })
             .filter(|t| self.claims == Claims::Any || t.claimed.is_none())
             .cloned()
-            .collect())
+            .collect::<Vec<_>>())
+        .map(|mut tickets| {
+            if let Some(me) = me {
+                folder.mine_first(&mut tickets, me);
+            }
+            tickets
+        })
     }
 }
 
@@ -379,6 +386,30 @@ mod tests {
         // Ready with mine is what `tk ready --mine` lists.
         q.condition = Condition::Ready;
         assert_eq!(ids(&q.matches(&folder).unwrap()), ["DCV-kkkk", "DCV-nnnn"]);
+    }
+
+    #[test]
+    fn ready_and_mine_put_my_queue_first_in_its_order() {
+        let (d, folder) = folder();
+        ticket(d.path(), "DCV-kkkk Free", "status: todo\n");
+        ticket(
+            d.path(),
+            "DCV-llll Second",
+            "status: todo\nassignee: w1\nqueue: 2\n",
+        );
+        ticket(
+            d.path(),
+            "DCV-mmmm First",
+            "status: todo\nassignee: w1\nqueue: 1\n",
+        );
+        let mut q = Query::new(Condition::Ready);
+        q.mine = Some("w1".into());
+        assert_eq!(
+            ids(&q.matches(&folder).unwrap()),
+            ["DCV-mmmm", "DCV-llll", "DCV-kkkk"]
+        );
+        q.condition = Condition::Listed(Scope::Open);
+        assert_eq!(ids(&q.matches(&folder).unwrap()), ["DCV-mmmm", "DCV-llll"]);
     }
 
     #[test]

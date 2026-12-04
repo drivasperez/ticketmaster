@@ -16,7 +16,7 @@ and the site is [ticketmaster.drpz.xyz](https://ticketmaster.drpz.xyz).
 
 ```sh
 tk init --prefix DCV            # in the ticket folder: writes .tk.toml
-tk use ~/notes/dcv/Tickets      # in a repository: remember its ticket folder
+tk use ~/notes/dcv/Tickets      # in a repository: remember its ticket folder, for all its jj workspaces
 tk new "Title" --kind bug --body "What is wrong."
 tk list
 tk set DCV-kqzv status=doing
@@ -33,6 +33,8 @@ tk set DCV-kqzv assignee=claude-2  # offer it to claude-2, who takes it with tk 
 tk ready --mine --as claude-2   # ready tickets plus those offered to claude-2
 tk claim DCV-kqzv --as claude-2 # or TK_AS; fails if someone else holds it, it's offered to someone else or a blocker is open
 tk release DCV-kqzv --as claude-2  # lets go of a claim, or withdraws an offer
+tk queue DCV-kqzv DCV-lmxt --as claude-2  # what claude-2 will take next, in order; --at 1 puts them first
+tk queue --as claude-2         # print claude-2's queue
 tk claims                       # who holds what, since when, last note
 tk wait --ready                 # block until something is ready, then list it; --timeout 30m exits 4
 tk wait --mine --unclaimed      # block until a ticket is offered to you (--as or TK_AS)
@@ -40,7 +42,7 @@ tk wait --new                   # block until a ticket nobody has triaged appear
 tk doctor
 tk prime                        # a short summary for an agent's context
 tk ui                           # browse and change tickets in the terminal
-tk ui --watch                   # read-only dashboard: b board, w who has what
+tk ui --watch                   # read-only dashboard: b board, w the list by who has what
 tk skill                        # instructions for agents
 ```
 
@@ -108,6 +110,13 @@ pane names a ticket's parent ("Part of") and its children ("Parts") beside
 its blockers, each a link in its status's colour. The board and who views
 stay flat.
 
+`w` in `tk ui` regroups the list by who has the tickets, beside the
+selected ticket as the list is, with the same keys, filters and mouse. Each
+agent with open tickets gets a heading, with what it holds first and then
+its queue in order; then come the unassigned tickets that are ready, then
+the other unassigned ones, then closed ones when the status filter shows
+them. `w` again goes back to the list, keeping the selected ticket.
+
 `tk ready` lists the open tickets to pick up: those whose status isn't
 before `new_status` (so not drafts), that nobody holds and that aren't in
 the claimed status, whose blockers are all closed, and that have no open
@@ -146,6 +155,23 @@ for longer than `stale_claim`, since setting `assignee` leaves no other
 record of when it was made. `w` in `tk ui` shows offers under their agent,
 marked `offered`.
 
+An agent's offers are its queue: what it means to take next, in order.
+`tk queue A B --as NAME` offers A and B to NAME and puts them at the end of
+NAME's queue in that order, or at a place with `--at 2`; a ticket already
+in the queue moves. Each queued ticket records its place as `queue: N` in
+front matter, and tk numbers the whole queue from 1 again whenever it
+changes it. `tk queue` refuses, with exit 3, a ticket someone else holds or
+that's offered to someone else; a ticket waiting on a blocker can be queued
+and simply isn't ready until the blocker closes. An offer made with
+`tk set` joins the end of the queue. `tk queue --as NAME` prints the queue,
+`tk ready --mine`, `tk list --mine` and `tk wait --mine` list it first and
+in order, so a worker takes the top ticket, and claiming, releasing or
+closing a ticket, or giving it to someone else with `tk set`, takes it out
+of the queue. `tk doctor` reports a `queue` on a ticket offered to nobody.
+`w` in `tk ui` lists each agent's queue under it after what it holds, with
+each ticket's place as `#1`, `#2`, and the other views show the place
+beside the assignee.
+
 ```toml
 claimed_status = "doing"        # default: the first open status after new_status
 stale_claim = "24h"             # the default; "2d", "36h" and so on
@@ -180,7 +206,7 @@ done
 # a worker
 export TK_AS=worker-2
 while true; do
-  tk wait --ready --mine         # what's offered to worker-2, or else anything ready
+  tk wait --ready --mine         # worker-2's queue first, then anything ready
   : # tk claim ID (exit 3: someone was quicker), do the work,
     # tk note ID "what changed", tk set ID status=done
 done

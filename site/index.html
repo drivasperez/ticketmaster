@@ -303,7 +303,7 @@ kryu claimed by claude-1: ~/notes/app/Tickets/APP-kryu Export a report as CSV.md
       <p>
         That writes <code>.tk.toml</code>, which lists the folder's statuses, kinds, tags and an
         optional footer for new tickets. Then, in the repository the tickets are about, record
-        where they live so tk finds them from anywhere inside it:
+        where they live so tk finds them from anywhere inside it, and in every jj workspace of it:
       </p>
       <pre data-copyable="true"><code>tk use ~/notes/app/Tickets</code></pre>
       <p>
@@ -365,6 +365,9 @@ kryu claimed by claude-1: ~/notes/app/Tickets/APP-kryu Export a report as CSV.md
 
         <dt>tk set &lt;id&gt; assignee=&lt;name&gt;</dt>
         <dd>Offer a ticket to an agent; <code>tk ready --mine</code> lists it for them and hides it from others</dd>
+
+        <dt>tk queue &lt;id&gt;… [--at N]</dt>
+        <dd>Line up what you'll take next, in order; <code>tk ready --mine</code> lists your queue first, and <code>tk ui</code> shows each agent's queue</dd>
 
         <dt>tk claim &lt;id&gt;</dt>
         <dd>Claim a ticket to work on it</dd>

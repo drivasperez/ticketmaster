@@ -39,7 +39,8 @@ pub enum Arrange {
     List,
     /// A column per open status, and one of recently closed tickets.
     Board,
-    /// A column per assignee, and one of ready, unclaimed tickets.
+    /// The list grouped by assignee, each agent's held tickets then its
+    /// queue, then what's ready and the rest, beside the selected ticket.
     Who,
 }
 
@@ -69,7 +70,7 @@ enum PriorityColumn {
 }
 
 /// Where the last draw put the list and the ticket, for the mouse. All are
-/// empty on the board and who views.
+/// empty on the board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Panes {
     list: Rect,
@@ -150,6 +151,11 @@ pub struct App {
     depth: Vec<usize>,
     /// How many children each of `shown` has among the shown or folded.
     kids: Vec<usize>,
+    /// Group headings drawn in the list above a row of `shown`, by row in
+    /// order: who has the tickets below, in the who view. They aren't
+    /// rows: the selection and `list`'s selected index skip them, though
+    /// `list`'s offset counts them, as it counts the lines drawn.
+    heads: Vec<(usize, String)>,
     /// Parents whose children are hidden, by name.
     folded: Vec<String>,
     list: ListState,
@@ -247,6 +253,7 @@ impl App {
             rows: vec![],
             depth: vec![],
             kids: vec![],
+            heads: vec![],
             folded: vec![],
             list: ListState::default(),
             statuses: Statuses::Open,
@@ -420,17 +427,32 @@ impl App {
                 steps += 1;
             }
         }
-        let listed: Vec<usize> = (0..self.tickets.len())
-            .filter(|&i| rows[i].is_some())
-            .collect();
-        let tree = nest(&self.tickets, &listed, &self.folded);
-        self.shown = tree.iter().map(|r| r.0).collect();
-        self.rows = tree
-            .iter()
-            .map(|r| rows[r.0].unwrap_or(Row::Matched))
-            .collect();
-        self.depth = tree.iter().map(|r| r.1).collect();
-        self.kids = tree.iter().map(|r| r.2).collect();
+        if self.arrange == Arrange::Who {
+            // Flat, in groups: parents for context would sit under the
+            // wrong agent.
+            self.shown.clear();
+            self.heads.clear();
+            for (head, group) in self.by_assignee() {
+                self.heads.push((self.shown.len(), head));
+                self.shown.extend(group);
+            }
+            self.rows = vec![Row::Matched; self.shown.len()];
+            self.depth = vec![0; self.shown.len()];
+            self.kids = vec![0; self.shown.len()];
+        } else {
+            let listed: Vec<usize> = (0..self.tickets.len())
+                .filter(|&i| rows[i].is_some())
+                .collect();
+            let tree = nest(&self.tickets, &listed, &self.folded);
+            self.shown = tree.iter().map(|r| r.0).collect();
+            self.rows = tree
+                .iter()
+                .map(|r| rows[r.0].unwrap_or(Row::Matched))
+                .collect();
+            self.depth = tree.iter().map(|r| r.1).collect();
+            self.kids = tree.iter().map(|r| r.2).collect();
+            self.heads.clear();
+        }
         let at = keep
             .and_then(|id| self.shown.iter().position(|&i| self.tickets[i].id == id))
             .or_else(|| {
@@ -482,6 +504,9 @@ impl App {
     /// Whether the list holds the ticket named `id`, matched or for
     /// context, folded away or not.
     fn listed(&self, id: &str) -> bool {
+        if self.arrange == Arrange::Who {
+            return (0..self.tickets.len()).any(|i| self.tickets[i].id == id && self.matches(i));
+        }
         let rows = self.rows();
         (0..self.tickets.len()).any(|i| self.tickets[i].id == id && rows[i].is_some())
     }
@@ -779,12 +804,16 @@ impl App {
     }
 
     /// Switches to `arrange`, or back to the list if it's showing.
+    /// The list and the who view hold the same tickets in different
+    /// orders, so the selected ticket stays selected.
     fn toggle(&mut self, arrange: Arrange) {
         self.arrange = if self.arrange == arrange {
             Arrange::List
         } else {
             arrange
         };
+        let keep = self.selected().map(|t| t.id.clone());
+        self.refilter(keep.as_deref());
     }
 
     /// The board's columns: one per open status, in the config's order,
@@ -818,16 +847,21 @@ impl App {
         out
     }
 
-    /// The columns grouped by assignee: one per name holding open tickets,
-    /// then the ready ones, as `tk ready` gives them.
+    /// The who view's groups, each a heading and indexes into `tickets`,
+    /// of the tickets the filters pass: one per assignee of open tickets,
+    /// by name, with what the agent holds first and then its queue in
+    /// order; then the unassigned tickets that are ready, as `tk ready`
+    /// gives them; then the other unassigned ones; then closed ones, when
+    /// the status filter shows them. Empty groups are left out.
     fn by_assignee(&self) -> Vec<(String, Vec<usize>)> {
         let config = &self.folder.config;
-        let open: Vec<usize> = (0..self.tickets.len())
-            .filter(|&i| self.matches_but_status(i))
-            .filter(|&i| !config.is_closed(self.tickets[i].status.as_deref()))
+        let passing: Vec<usize> = (0..self.tickets.len())
+            .filter(|&i| self.matches(i))
             .collect();
-        let mut names: Vec<&String> = open
+        let closed = |i: usize| config.is_closed(self.tickets[i].status.as_deref());
+        let mut names: Vec<&String> = passing
             .iter()
+            .filter(|&&i| !closed(i))
             .filter_map(|&i| self.tickets[i].assignee.as_ref())
             .collect();
         names.sort();
@@ -835,19 +869,30 @@ impl App {
         let mut out: Vec<(String, Vec<usize>)> = names
             .into_iter()
             .map(|n| {
-                let rows = open
+                let mut rows: Vec<usize> = passing
                     .iter()
                     .copied()
-                    .filter(|&i| self.tickets[i].assignee.as_ref() == Some(n))
+                    .filter(|&i| !closed(i) && self.tickets[i].assignee.as_ref() == Some(n))
                     .collect();
+                rows.sort_by_key(|&i| self.folder.mine_rank(&self.tickets[i], n));
                 (format!("@{n}"), rows)
             })
             .collect();
-        let ready = open
-            .into_iter()
-            .filter(|&i| self.folder.is_ready(&self.tickets[i], &self.tickets))
-            .collect();
-        out.push(("ready, unclaimed".into(), ready));
+        let (ready, rest): (Vec<usize>, Vec<usize>) = passing
+            .iter()
+            .copied()
+            .filter(|&i| !closed(i) && self.tickets[i].assignee.is_none())
+            .partition(|&i| self.folder.is_ready(&self.tickets[i], &self.tickets));
+        out.push(("ready".into(), ready));
+        out.push(("not ready".into(), rest));
+        out.push((
+            "closed".into(),
+            passing.into_iter().filter(|&i| closed(i)).collect(),
+        ));
+        out.retain(|(_, rows)| !rows.is_empty());
+        for (head, rows) in &mut out {
+            *head = format!("{head} · {}", rows.len());
+        }
         out
     }
 
@@ -908,8 +953,30 @@ impl App {
         if !rows.contains(at) {
             return None;
         }
-        let row = self.list.offset() + usize::from(at.y - rows.y);
+        let line = self.list.offset() + usize::from(at.y - rows.y);
+        self.row_of_line(line)
+    }
+
+    /// The row of `shown` drawn on a line of the list, counted from its
+    /// top: none for a heading or past the end.
+    fn row_of_line(&self, line: usize) -> Option<usize> {
+        let mut heads = 0;
+        for &(at, _) in &self.heads {
+            if at + heads == line {
+                return None;
+            }
+            if at + heads < line {
+                heads += 1;
+            }
+        }
+        let row = line.checked_sub(heads)?;
         (row < self.shown.len()).then_some(row)
+    }
+
+    /// The line of the list a row of `shown` is drawn on: its row plus the
+    /// headings above it.
+    fn line_of_row(&self, row: usize) -> usize {
+        row + self.heads.iter().filter(|&&(at, _)| at <= row).count()
     }
 
     /// The link the last draw put at a point on the screen, if any.
@@ -1215,20 +1282,16 @@ impl App {
             _ => {}
         }
         match key.code {
-            // The board and who views show no selection, so the keys that
-            // act on the selected ticket are off there.
+            // The board shows no selection, so the keys that act on the
+            // selected ticket are off there.
             KeyCode::Char('s' | 'p' | ']' | '[' | 'e' | 'o' | 'z' | '-')
             | KeyCode::Enter
             | KeyCode::Tab
             | KeyCode::BackTab
             | KeyCode::Backspace
-                if !ctrl && self.arrange != Arrange::List =>
+                if !ctrl && self.arrange == Arrange::Board =>
             {
-                let back = match self.arrange {
-                    Arrange::Board => 'b',
-                    _ => 'w',
-                };
-                anyhow::bail!("{back} goes back to the list, to pick a ticket");
+                anyhow::bail!("b goes back to the list, to pick a ticket");
             }
             _ => {}
         }
@@ -1505,9 +1568,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Layout::vertical([Constraint::Min(1), Constraint::Length(bar.len() as u16)]).areas(area);
     app.panes = Panes::default();
     match app.arrange {
-        Arrange::List => draw_split(frame, app, main, split),
+        Arrange::List | Arrange::Who => draw_split(frame, app, main, split),
         Arrange::Board => draw_columns(frame, app, main, split, &app.board(), "board"),
-        Arrange::Who => draw_columns(frame, app, main, split, &app.by_assignee(), "who"),
     }
     let lines: Vec<Line> = bar
         .into_iter()
@@ -1565,7 +1627,7 @@ fn draw_split(frame: &mut Frame, app: &mut App, main: Rect, split: Split) {
         }
         Split::Stacked => {
             let [top, bottom] = Layout::vertical([
-                Constraint::Length(list_height(main.height, app.shown.len())),
+                Constraint::Length(list_height(main.height, app.shown.len() + app.heads.len())),
                 Constraint::Min(1),
             ])
             .areas(main);
@@ -1700,11 +1762,17 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, widths: &RowWidths, r
             let status = t.status.as_deref();
             let tree = tree_marks(app, row);
             // The assignee follows the title; a blocked ticket is dimmed.
-            let who = t
-                .assignee
-                .as_deref()
-                .map(|a| format!(" @{a}"))
-                .unwrap_or_default();
+            // In the who view the heading names the assignee, so only an
+            // offer's place in the queue follows.
+            let who = if app.arrange == Arrange::Who {
+                match queued(app, t) {
+                    Some(n) => format!(" #{n}"),
+                    None if app.folder.is_offered(t) => " offered".to_owned(),
+                    None => String::new(),
+                }
+            } else {
+                who(app, t)
+            };
             let blocked = !app.blockers[i].is_empty();
             let mark = mark_span(app, &t.id);
             let title_room = room.saturating_sub(
@@ -1761,20 +1829,45 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, widths: &RowWidths, r
             ListItem::new(Line::from(spans))
         })
         .collect();
+    // Headings go in as lines of their own; the state drawn with counts
+    // lines, so the selection is moved past the headings above it.
+    let mut items = items;
+    for (n, (at, head)) in app.heads.iter().enumerate() {
+        items.insert(
+            at + n,
+            ListItem::new(Line::from(head.clone()).bold().dark_gray()),
+        );
+    }
+    let mut state = ListState::default()
+        .with_offset(app.list.offset())
+        .with_selected(app.list.selected().map(|r| app.line_of_row(r)));
+    // The heading above the first row of a group stays in sight with it.
+    if let Some(line) = state.selected()
+        && line > 0
+        && line == state.offset()
+        && app.row_of_line(line - 1).is_none()
+    {
+        *state.offset_mut() = line - 1;
+    }
     let list = List::new(items)
         .block(block)
         .highlight_style(Style::new().reversed());
-    frame.render_stateful_widget(list, area, &mut app.list);
+    frame.render_stateful_widget(list, area, &mut state);
+    *app.list.offset_mut() = state.offset();
 }
 
 /// The list's title: its filters, how many tickets it shows, and how long
 /// since the folder changed.
 fn list_title(app: &App) -> String {
-    let mut filters = vec![match &app.statuses {
+    let mut filters: Vec<String> = (app.arrange == Arrange::Who)
+        .then(|| "who".to_owned())
+        .into_iter()
+        .collect();
+    filters.push(match &app.statuses {
         Statuses::Open => "open".to_owned(),
         Statuses::All => "all".to_owned(),
         Statuses::Only(s) => s.clone(),
-    }];
+    });
     if let Some(k) = &app.kind {
         filters.push(k.clone());
     }
@@ -1891,18 +1984,8 @@ fn draw_columns(
                     Span::raw(format!(" {}", t.priority.as_deref().unwrap_or("-"))).dark_gray(),
                 );
             }
-            if app.arrange == Arrange::Who {
-                let status = t.status.as_deref();
-                first.push(Span::styled(
-                    format!(" {}", status.unwrap_or("-")),
-                    status_style(app, status),
-                ));
-                // An offer sits under its agent, but nobody holds it yet.
-                if app.folder.is_offered(t) {
-                    first.push(Span::raw(" offered").dark_gray().italic());
-                }
-            } else if let Some(a) = &t.assignee {
-                first.push(Span::raw(format!(" @{a}")).cyan());
+            if t.assignee.is_some() {
+                first.push(Span::raw(who(app, t)).cyan());
             }
             first.push(mark_span(app, &t.id));
             lines.push(Line::from(first));
@@ -1917,6 +2000,23 @@ fn draw_columns(
             lines.push(Line::from(format!("+{} more", rows.len() - show)).dark_gray());
         }
         frame.render_widget(Paragraph::new(lines).block(block), col);
+    }
+}
+
+/// A ticket's place in its assignee's queue, while it's offered to them.
+fn queued(app: &App, t: &Ticket) -> Option<u32> {
+    t.queue.filter(|_| app.folder.is_offered(t))
+}
+
+/// Who a ticket is assigned to, as ` @name`, with its place in their queue
+/// as ` @name #2`, or nothing.
+fn who(app: &App, t: &Ticket) -> String {
+    let Some(a) = &t.assignee else {
+        return String::new();
+    };
+    match queued(app, t) {
+        Some(n) => format!(" @{a} #{n}"),
+        None => format!(" @{a}"),
     }
 }
 
@@ -2203,13 +2303,7 @@ impl App {
                         .unwrap_or_default(),
                     gray,
                 ),
-                Piece::new(
-                    t.assignee
-                        .as_deref()
-                        .map(|a| format!(" @{a}"))
-                        .unwrap_or_default(),
-                    Style::new().cyan(),
-                ),
+                Piece::new(who(self, t), Style::new().cyan()),
             ],
         ];
         // Its family and what it waits on, each ticket a link, with its
@@ -2567,6 +2661,25 @@ const LIST_KEYS: &[BarKey] = &[
     ("q quit", 3),
 ];
 
+/// The list's keys, with `w` going back to it.
+const WHO_KEYS: &[BarKey] = &[
+    ("j/k move", 1),
+    ("/ search", 1),
+    ("f status", 3),
+    ("t kind", 4),
+    ("a assignee", 4),
+    ("s status", 2),
+    ("u undo", 3),
+    ("n new", 3),
+    ("b board", 2),
+    ("w list", 2),
+    ("e edit", 2),
+    ("o Obsidian", 5),
+    ("Tab links", 4),
+    ("? help", 0),
+    ("q quit", 3),
+];
+
 const COLUMN_KEYS: &[BarKey] = &[
     ("/ search", 1),
     ("t kind", 4),
@@ -2673,14 +2786,15 @@ fn bar(app: &App, width: usize, most: usize) -> (Vec<String>, Style) {
             });
             let keys = match app.arrange {
                 Arrange::List => LIST_KEYS,
-                Arrange::Board | Arrange::Who => COLUMN_KEYS,
+                Arrange::Who => WHO_KEYS,
+                Arrange::Board => COLUMN_KEYS,
             };
             (fresh.unwrap_or_default(), keys, Style::new().dark_gray())
         }
     };
     // In the list, a marked link and somewhere to go back to come first.
     let mut keys = keys.to_vec();
-    if app.message.is_none() && app.mode == Mode::Normal && app.arrange == Arrange::List {
+    if app.message.is_none() && app.mode == Mode::Normal && app.arrange != Arrange::Board {
         if !app.back.is_empty() {
             keys.insert(0, ("⌫ back", 1));
         }
@@ -2732,7 +2846,10 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("r", "reload (changes show by themselves)"),
     ("b", "board: a column per status (b again: list)"),
-    ("w", "who: by assignee, and what's ready (w: list)"),
+    (
+        "w",
+        "who: the list by assignee, with each queue in order (w: list)",
+    ),
     ("q Esc", "quit"),
 ];
 
@@ -3394,11 +3511,11 @@ mod tests {
     }
 
     #[test]
-    fn keys_that_act_on_the_selected_ticket_are_off_on_the_board_and_who() {
-        // Regression: the board and who views draw no selection, but s, ],
-        // e and the rest acted on the list's hidden selection.
+    fn keys_that_act_on_the_selected_ticket_are_off_on_the_board() {
+        // Regression: the board draws no selection, but s, ], e and the
+        // rest acted on the list's hidden selection.
         let (_d, mut app) = app();
-        for view in ["b", "w"] {
+        for view in ["b"] {
             press(&mut app, view);
             for key in ["]", "[", "s", "p", "z"] {
                 assert_eq!(press(&mut app, key), Action::None);
@@ -4312,74 +4429,227 @@ mod tests {
         assert_eq!(app.tickets[closed[0]].id, "DCV-llll");
     }
 
-    #[test]
-    fn who_marks_an_offer_as_offered_rather_than_held() {
-        let (dir, mut app, _) = watched(Access::ReadOnly);
+    /// The crowded fixture, with a ticket first whose text is long enough to
+    /// scroll in any pane.
+    fn scrolling() -> (tempfile::TempDir, App) {
+        let (dir, _) = crowded();
+        let body: String = (1..=80)
+            .map(|n| format!("Line {n} of the text.\n"))
+            .collect();
+        fs::write(
+            dir.path().join("DCV-aaaa Long.md"),
+            format!("---\nid: DCV-aaaa\nstatus: draft\nkind: bug\ncreated: 1999-01-01T00:00:00Z\n---\n{body}"),
+        )
+        .unwrap();
+        let app = App::new(Folder::open(dir.path()).unwrap()).unwrap();
+        (dir, app)
+    }
+
+    fn wheel(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
+        app.mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    /// A point inside `area`, away from its edges.
+    fn inside(area: Rect) -> (u16, u16) {
+        (area.x + area.width / 2, area.y + area.height / 2)
+    }
+
+    /// The app fixture with Alpha (todo) and Beta (doing) as they are,
+    /// and more tickets: agent-a holds one and has queued two, agent-b
+    /// holds one, and one waits on Alpha.
+    fn who_app() -> (tempfile::TempDir, App) {
+        let (dir, _) = app();
         let note = |name: &str, front: &str| {
             let id = name.split(' ').next().unwrap();
             fs::write(
                 dir.path().join(format!("{name}.md")),
-                format!("---\nid: {id}\nkind: bug\n{front}---\n"),
+                format!("---\nid: {id}\nkind: bug\n{front}---\nAbout {name}.\n"),
             )
             .unwrap();
         };
         note(
-            "DCV-nnnn Held",
+            "DCV-nnnn Held by a",
             "status: doing\nassignee: agent-a\nclaimed: 2026-12-04T00:00:00Z\n",
         );
-        note("DCV-oooo Offered", "status: todo\nassignee: agent-a\n");
-        app.reload().unwrap();
-        press(&mut app, "w");
-        assert_eq!(
-            board_ids(&app, &app.by_assignee())[0],
-            (
-                "@agent-a".into(),
-                vec!["DCV-oooo".into(), "DCV-nnnn".into()]
-            )
+        note(
+            "DCV-oooo Second for a",
+            "status: todo\nassignee: agent-a\nqueue: 2\n",
         );
-        let s = screen(&mut app);
-        assert!(s.contains("oooo todo offered"), "{s}");
-        assert!(!s.contains("nnnn doing offered"), "{s}");
+        note(
+            "DCV-pppp First for a",
+            "status: todo\nassignee: agent-a\nqueue: 1\n",
+        );
+        note("DCV-qqqq Offered to a", "status: todo\nassignee: agent-a\n");
+        note(
+            "DCV-rrrr Held by b",
+            "status: doing\nassignee: agent-b\nclaimed: 2026-12-04T00:00:00Z\n",
+        );
+        note(
+            "DCV-ssss Waiting",
+            "status: todo\nblocked_by:\n  - \"[[DCV-kkkk Alpha]]\"\n",
+        );
+        note("DCV-tttt Done by a", "status: done\nassignee: agent-a\n");
+        let app = App::new(Folder::open(dir.path()).unwrap()).unwrap();
+        (dir, app)
     }
 
     #[test]
-    fn w_groups_open_tickets_by_assignee_and_lists_whats_ready() {
-        let (dir, mut app, _) = watched(Access::ReadOnly);
-        let note = |name: &str, front: &str| {
-            let id = name.split(' ').next().unwrap();
-            fs::write(
-                dir.path().join(format!("{name}.md")),
-                format!("---\nid: {id}\nkind: bug\n{front}---\n"),
-            )
-            .unwrap();
-        };
-        note("DCV-nnnn Held by a", "status: doing\nassignee: agent-a\n");
-        note("DCV-oooo Held by b", "status: doing\nassignee: agent-b\n");
-        note(
-            "DCV-pppp Waiting",
-            "status: todo\nblocked_by:\n  - \"[[DCV-kkkk Alpha]]\"\n",
-        );
-        note("DCV-qqqq Done by a", "status: done\nassignee: agent-a\n");
-        app.reload().unwrap();
-        press(&mut app, "w");
+    fn w_groups_the_list_by_assignee_with_each_queue_in_order() {
+        let (_d, mut app) = who_app();
+        // The list's selection carries over; g goes to the top.
+        press(&mut app, "wg");
         assert_eq!(app.arrange, Arrange::Who);
         assert_eq!(
             board_ids(&app, &app.by_assignee()),
             [
-                ("@agent-a".into(), vec!["DCV-nnnn".to_owned()]),
-                ("@agent-b".into(), vec!["DCV-oooo".into()]),
-                // DCV-llll is doing, the claimed status, so it isn't ready
-                // even with no assignee.
-                ("ready, unclaimed".into(), vec!["DCV-kkkk".into()]),
+                // What agent-a holds, then its queue by place, then the
+                // offer with no place.
+                (
+                    "@agent-a · 4".into(),
+                    vec![
+                        "DCV-nnnn".to_owned(),
+                        "DCV-pppp".into(),
+                        "DCV-oooo".into(),
+                        "DCV-qqqq".into()
+                    ]
+                ),
+                ("@agent-b · 1".into(), vec!["DCV-rrrr".into()]),
+                ("ready · 1".into(), vec!["DCV-kkkk".into()]),
+                // Beta is doing, the claimed status, so it isn't ready even
+                // with no assignee; Waiting waits on Alpha.
+                (
+                    "not ready · 2".into(),
+                    vec!["DCV-ssss".into(), "DCV-llll".into()]
+                ),
             ]
         );
-        let s = screen(&mut app);
-        assert!(s.contains("who · changed"), "{s}");
-        assert!(s.contains("@agent-a · 1"), "{s}");
-        assert!(s.contains("ready, unclaimed · 1"), "{s}");
-        assert!(s.contains("nnnn doing"), "{s}");
-        press(&mut app, "b");
-        assert_eq!(app.arrange, Arrange::Board);
+        let s = screen_at(&mut app, 120, 30);
+        let lines: Vec<&str> = s.lines().collect();
+        let at = |text: &str| {
+            lines
+                .iter()
+                .position(|l| l.contains(text))
+                .unwrap_or_else(|| panic!("{text}\n{s}"))
+        };
+        assert!(s.contains(" who · open · 8 of 10"), "{s}");
+        // Headings are lines of their own, above their tickets, in order.
+        let order = [
+            "@agent-a · 4",
+            "nnnn doing Held by a",
+            "pppp todo  First for a #1",
+            "oooo todo  Second for a #2",
+            "qqqq todo  Offered to a offered",
+            "@agent-b · 1",
+            "rrrr doing Held by b",
+            "ready · 1",
+            "kkkk todo  Alpha",
+            "not ready · 2",
+        ];
+        let rows: Vec<usize> = order.iter().map(|t| at(t)).collect();
+        assert!(rows.windows(2).all(|w| w[0] + 1 == w[1]), "{s}");
+        // The heading names the assignee, so the rows don't.
+        assert!(!lines[rows[1]].contains("@agent-a"), "{s}");
+        // The first ticket is selected and shown beside the list.
+        assert_eq!(app.selected().unwrap().id, "DCV-nnnn");
+        assert!(s.contains("About DCV-nnnn Held by a."), "{s}");
+        // Moving steps over headings, from one group into the next.
+        press(&mut app, "jjjj");
+        assert_eq!(app.selected().unwrap().id, "DCV-rrrr");
+        // Back in the list, the same ticket stays selected.
+        press(&mut app, "w");
+        assert_eq!(app.arrange, Arrange::List);
+        assert_eq!(app.selected().unwrap().id, "DCV-rrrr");
+        assert!(app.heads.is_empty());
+    }
+
+    #[test]
+    fn who_acts_on_the_selected_ticket_as_the_list_does() {
+        let (_d, mut app) = who_app();
+        press(&mut app, "wg");
+        press(&mut app, "jjjjj");
+        assert_eq!(app.selected().unwrap().id, "DCV-kkkk");
+        press(&mut app, "]");
+        // Doing, the claimed status, Alpha leaves ready and stays selected.
+        let t = app.selected().unwrap();
+        assert_eq!(
+            (t.id.as_str(), t.status.as_deref()),
+            ("DCV-kkkk", Some("doing"))
+        );
+        assert!(app.heads.iter().all(|(_, h)| !h.starts_with("ready")));
+        assert!(matches!(press(&mut app, "e"), Action::Edit(_)));
+        // Filters narrow the groups; an empty group goes.
+        press(&mut app, "/held\n");
+        assert_eq!(
+            app.heads
+                .iter()
+                .map(|(_, h)| h.as_str())
+                .collect::<Vec<_>>(),
+            ["@agent-a · 1", "@agent-b · 1"]
+        );
+        // With every status shown, closed tickets come last.
+        press(&mut app, "\x1b");
+        let (_d, mut app) = who_app();
+        press(&mut app, "wf");
+        assert_eq!(app.heads.last().unwrap().1, "closed · 2");
+        let closed = app.heads.last().unwrap().0;
+        let ids: Vec<&str> = app.shown[closed..]
+            .iter()
+            .map(|&i| app.tickets[i].id.as_str())
+            .collect();
+        assert_eq!(ids, ["DCV-tttt", "DCV-mmmm"]);
+    }
+
+    #[test]
+    fn who_stacks_in_a_narrow_pane_and_clicks_skip_its_headings() {
+        for (w, h, want) in [(40, 30, Split::Stacked), (120, 30, Split::Beside)] {
+            let (_d, mut app) = who_app();
+            press(&mut app, "wg");
+            let s = screen_at(&mut app, w, h);
+            assert_eq!(app.split, Some(want), "{s}");
+            assert!(s.contains("@agent-a · 4"), "{s}");
+            assert!(s.contains("About DCV-nnnn"), "{s}");
+            let rows = app.panes.rows;
+            // Line 6 is agent-b's heading: a click there selects nothing.
+            let line = s.lines().nth(usize::from(rows.y + 5)).unwrap();
+            assert!(line.contains("@agent-b · 1"), "{w}x{h}\n{s}");
+            click(&mut app, (rows.x + 1, rows.y + 5));
+            assert_eq!(app.selected().unwrap().id, "DCV-nnnn", "{w}x{h}");
+            // The line under it is Held by b.
+            click(&mut app, (rows.x + 1, rows.y + 6));
+            assert_eq!(app.selected().unwrap().id, "DCV-rrrr", "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn who_keeps_a_groups_heading_in_sight_when_scrolling() {
+        let (_d, mut app) = who_app();
+        press(&mut app, "w");
+        // Twelve lines of list in eight rows: move to the end and back up
+        // to agent-b's ticket, the first of its group.
+        press(&mut app, "G");
+        screen_at(&mut app, 120, 10);
+        assert!(app.list.offset() > 0);
+        while app.selected().unwrap().id != "DCV-rrrr" {
+            press(&mut app, "k");
+            screen_at(&mut app, 120, 10);
+        }
+        press(&mut app, "kkkk");
+        screen_at(&mut app, 120, 10);
+        press(&mut app, "jjjj");
+        let s = screen_at(&mut app, 120, 10);
+        let rows = app.panes.rows;
+        let lines: Vec<&str> = s.lines().collect();
+        let held = lines
+            .iter()
+            .position(|l| l.starts_with("rrrr doing"))
+            .unwrap();
+        assert!(held > usize::from(rows.y), "{s}");
+        assert!(lines[held - 1].contains("@agent-b"), "{s}");
     }
 
     fn area(width: u16, height: u16) -> Rect {
@@ -4693,67 +4963,6 @@ mod tests {
             .filter(|l| l.trim_start().starts_with("Ticket number"))
             .count();
         assert!(more > 0 && shown + more <= 14, "{s}");
-    }
-
-    #[test]
-    fn who_stacks_its_columns_in_a_narrow_pane() {
-        let (dir, _) = crowded();
-        for (n, who) in [
-            ("DCV-60", "agent-a"),
-            ("DCV-61", "agent-b"),
-            ("DCV-62", "agent-c"),
-        ] {
-            fs::write(
-                dir.path().join(format!("{n} Held.md")),
-                format!("---\nid: {n}\nstatus: doing\nkind: bug\nassignee: {who}\n---\n"),
-            )
-            .unwrap();
-        }
-        let mut app = App::new(Folder::open(dir.path()).unwrap()).unwrap();
-        press(&mut app, "w");
-        let s = screen_at(&mut app, 40, 30);
-        // One column a row: each assignee's heading starts the line.
-        for h in [
-            "@agent-a · 1",
-            "@agent-b · 1",
-            "@agent-c · 1",
-            "ready, unclaimed",
-        ] {
-            assert!(
-                s.lines().any(|l| l.starts_with(&format!(" {h}"))),
-                "{h}\n{s}"
-            );
-        }
-    }
-
-    /// The crowded fixture, with a ticket first whose text is long enough to
-    /// scroll in any pane.
-    fn scrolling() -> (tempfile::TempDir, App) {
-        let (dir, _) = crowded();
-        let body: String = (1..=80)
-            .map(|n| format!("Line {n} of the text.\n"))
-            .collect();
-        fs::write(
-            dir.path().join("DCV-aaaa Long.md"),
-            format!("---\nid: DCV-aaaa\nstatus: draft\nkind: bug\ncreated: 1999-01-01T00:00:00Z\n---\n{body}"),
-        )
-        .unwrap();
-        let app = App::new(Folder::open(dir.path()).unwrap()).unwrap();
-        (dir, app)
-    }
-
-    fn wheel(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
-        app.mouse(MouseEvent {
-            kind,
-            column,
-            row,
-            modifiers: KeyModifiers::NONE,
-        });
-    }
-
-    /// A point inside `area`, away from its edges.
-    fn inside(area: Rect) -> (u16, u16) {
-        (area.x + area.width / 2, area.y + area.height / 2)
     }
 
     #[test]

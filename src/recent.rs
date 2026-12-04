@@ -172,6 +172,7 @@ mod tests {
             blocked_by: vec![],
             assignee: None,
             claimed: None,
+            queue: None,
             path: PathBuf::from(format!("{id}.md")),
         }
     }
