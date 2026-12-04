@@ -692,10 +692,7 @@ impl Folder {
         text: &str,
         stamp: &str,
     ) -> anyhow::Result<Ticket> {
-        let author = author.trim();
-        if author.is_empty() {
-            bail!(NOTE_AUTHOR);
-        }
+        let author = signer(author, NOTE_AUTHOR)?;
         if text.trim().is_empty() {
             bail!("the note is empty");
         }
@@ -1233,11 +1230,7 @@ impl Folder {
         blockers: Blockers,
         stamp: &str,
     ) -> anyhow::Result<Claimed> {
-        let name = name.trim();
-        if name.is_empty() {
-            bail!("say who is claiming it with --as NAME or TK_AS");
-        }
-        note::check_value(name).map_err(anyhow::Error::msg)?;
+        let name = signer(name, "say who is claiming it with --as NAME or TK_AS")?;
         let _lock = Lock::take(&self.dir)?;
         let ticket = self.find(reference)?;
         if self.config.is_closed(ticket.status.as_deref()) {
@@ -1298,10 +1291,7 @@ impl Folder {
     /// status, and notes who released it from whom, stamped `stamp`. Fails,
     /// changing nothing, on a ticket nobody holds.
     pub fn release(&self, reference: &str, by: &str, stamp: &str) -> anyhow::Result<Released> {
-        let by = by.trim();
-        if by.is_empty() {
-            bail!("say who is releasing it with --as NAME or TK_AS");
-        }
+        let by = signer(by, "say who is releasing it with --as NAME or TK_AS")?;
         let _lock = Lock::take(&self.dir)?;
         let ticket = self.find(reference)?;
         if self.config.is_closed(ticket.status.as_deref()) {
@@ -1376,6 +1366,21 @@ fn last_touched(t: &Ticket) -> anyhow::Result<jiff::Timestamp> {
         .max()
         .or_else(|| modified(&t.path).and_then(|m| jiff::Timestamp::try_from(m).ok()))
         .unwrap_or_else(jiff::Timestamp::now))
+}
+
+/// The name `--as` or `TK_AS` gave, trimmed, for signing a note or a claim.
+/// Fails with `missing` when it's blank, and when it has a line break, which
+/// would split the note's `- STAMP NAME: text` line or start a new key in
+/// front matter.
+fn signer<'a>(name: &'a str, missing: &str) -> anyhow::Result<&'a str> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("{missing}");
+    }
+    if name.contains(['\n', '\r']) {
+        bail!("{name:?} has a line break; a name is one line");
+    }
+    Ok(name)
 }
 
 /// The time a note entry was stamped: UTC when the stamp ends in `Z`, as
@@ -2706,6 +2711,38 @@ mod tests {
         let err = folder.note("kqzv", " ", "Anonymous.", "T").unwrap_err();
         assert!(err.to_string().contains("--as NAME or TK_AS"), "{err}");
         assert_eq!(fs::read_to_string(&t.path).unwrap(), after);
+    }
+
+    #[test]
+    fn note_release_and_claim_refuse_an_author_with_a_line_break() {
+        // Regression: the author went raw into the `- STAMP AUTHOR: text`
+        // line, so its second half landed in the body as a stray line.
+        let (_d, folder) = folder();
+        let t = folder
+            .create(&new("Job", "bug"), &mut draws(&["kkkk"]))
+            .unwrap();
+        folder
+            .claim("kkkk", "a", Steal::No, Blockers::Refuse, "T")
+            .unwrap();
+        let before = fs::read_to_string(&t.path).unwrap();
+        for author in ["a\nb", "a\rb", "a\r\n## Heading"] {
+            let err = folder.note("kkkk", author, "Hi.", "T").unwrap_err();
+            assert!(err.to_string().contains("line break"), "{err}");
+            let err = folder.release("kkkk", author, "T").unwrap_err();
+            assert!(err.to_string().contains("line break"), "{err}");
+            let err = folder
+                .claim("kkkk", author, Steal::Yes, Blockers::Refuse, "T")
+                .unwrap_err();
+            assert!(err.to_string().contains("line break"), "{err}");
+            assert_eq!(fs::read_to_string(&t.path).unwrap(), before);
+        }
+        // A line break at either end is only whitespace, trimmed as before.
+        folder.note("kkkk", "b\n", "Hi.", "S").unwrap();
+        assert!(
+            fs::read_to_string(&t.path)
+                .unwrap()
+                .contains("- S b: Hi.\n")
+        );
     }
 
     /// Writes a ticket by hand with the given extra front matter.
