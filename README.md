@@ -185,7 +185,9 @@ priority and then shows the status as a coloured dot before it cuts titles.
 The key bar wraps onto a second line in a tall enough pane and otherwise
 keeps the most used keys and `? help`. The board and who views put their
 columns in rows when the pane is too narrow for them side by side, and a
-column with more tickets than room says how many more.
+column with more tickets than room says how many more. The mouse wheel
+scrolls whichever pane is under the pointer: over the list it moves the
+selection, over the ticket it scrolls the text.
 
 ## License
 

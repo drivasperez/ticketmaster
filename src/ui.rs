@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -63,6 +65,17 @@ enum PriorityColumn {
     Shown,
     Hidden,
 }
+
+/// Where the last draw put the list and the ticket, for the mouse. Both are
+/// empty on the board and who views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Panes {
+    list: Rect,
+    detail: Rect,
+}
+
+/// How many lines a notch of the wheel scrolls the ticket.
+const WHEEL_LINES: i32 = 3;
 
 /// How many closed tickets the board's last column shows.
 const RECENTLY_CLOSED: usize = 10;
@@ -161,6 +174,10 @@ pub struct App {
     /// The split the last draw used, so a resize near the boundary doesn't
     /// flip it back and forth.
     split: Option<Split>,
+    /// Where the last draw put the panes.
+    panes: Panes,
+    /// How far the ticket's text can scroll at the last draw's width.
+    scroll_max: u16,
 }
 
 /// A status change made in the viewer.
@@ -207,6 +224,8 @@ impl App {
             unreadable: vec![],
             reload_error: None,
             split: None,
+            panes: Panes::default(),
+            scroll_max: u16::MAX,
         };
         app.reload()?;
         // The first read finds every ticket; none of them is a change.
@@ -723,6 +742,34 @@ impl App {
             .max(self.modified.get(i).copied().flatten())
     }
 
+    /// Handles the mouse. The wheel scrolls whichever pane the pointer is
+    /// over, as the last draw laid them out: over the list it moves the
+    /// selection, over the ticket it scrolls the text and keeps the
+    /// selection. Pickers and help ignore it.
+    pub fn mouse(&mut self, event: MouseEvent) {
+        if !matches!(self.mode, Mode::Normal | Mode::Search) {
+            return;
+        }
+        let by: i32 = match event.kind {
+            MouseEventKind::ScrollDown => 1,
+            MouseEventKind::ScrollUp => -1,
+            _ => return,
+        };
+        let at = ratatui::layout::Position::new(event.column, event.row);
+        if self.panes.list.contains(at) {
+            self.step(by as isize);
+        } else if self.panes.detail.contains(at) {
+            self.scroll_by(by * WHEEL_LINES);
+        }
+    }
+
+    /// Scrolls the ticket's text `by` lines, no further than its end as the
+    /// last draw wrapped it.
+    fn scroll_by(&mut self, by: i32) {
+        let to = (i32::from(self.scroll) + by).clamp(0, i32::from(self.scroll_max));
+        self.scroll = to as u16;
+    }
+
     /// Handles a key. `draw` names new tickets.
     pub fn key(&mut self, key: KeyEvent, draw: Draw) -> Action {
         if key.kind != KeyEventKind::Press {
@@ -899,10 +946,10 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => self.step(-1),
             KeyCode::Char('g') | KeyCode::Home => self.step(isize::MIN / 2),
             KeyCode::Char('G') | KeyCode::End => self.step(isize::MAX / 2),
-            KeyCode::Char('d') if ctrl => self.scroll = self.scroll.saturating_add(10),
-            KeyCode::Char('u') if ctrl => self.scroll = self.scroll.saturating_sub(10),
-            KeyCode::Char('J') | KeyCode::PageDown => self.scroll = self.scroll.saturating_add(10),
-            KeyCode::Char('K') | KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(10),
+            KeyCode::Char('d') if ctrl => self.scroll_by(10),
+            KeyCode::Char('u') if ctrl => self.scroll_by(-10),
+            KeyCode::Char('J') | KeyCode::PageDown => self.scroll_by(10),
+            KeyCode::Char('K') | KeyCode::PageUp => self.scroll_by(-10),
             KeyCode::Char('/') => {
                 self.query.clear();
                 self.mode = Mode::Search;
@@ -1169,6 +1216,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let (bar, style) = bar(app, usize::from(area.width), most);
     let [main, bar_area] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(bar.len() as u16)]).areas(area);
+    app.panes = Panes::default();
     match app.arrange {
         Arrange::List => draw_split(frame, app, main, split),
         Arrange::Board => draw_columns(frame, app, main, split, &app.board(), "board"),
@@ -1220,6 +1268,10 @@ fn draw_split(frame: &mut Frame, app: &mut App, main: Rect, split: Split) {
                 Constraint::Min(1),
             ])
             .areas(main);
+            app.panes = Panes {
+                list: left,
+                detail: right,
+            };
             draw_list(frame, app, left, &widths, Borders::RIGHT);
             draw_detail(frame, app, right);
         }
@@ -1229,6 +1281,10 @@ fn draw_split(frame: &mut Frame, app: &mut App, main: Rect, split: Split) {
                 Constraint::Min(1),
             ])
             .areas(main);
+            app.panes = Panes {
+                list: top,
+                detail: bottom,
+            };
             draw_list(frame, app, top, &widths, Borders::BOTTOM);
             draw_detail(frame, app, bottom);
         }
@@ -1560,7 +1616,7 @@ fn name_spans(shorts: &Shorts, name: &str) -> Vec<Span<'static>> {
     }
 }
 
-fn draw_detail(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
     let Some(t) = app.selected() else {
         frame.render_widget(Paragraph::new("No tickets match.").dark_gray(), area);
         return;
@@ -1624,15 +1680,18 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect) {
     }
     lines.push(Line::default());
     lines.extend(body_lines(&app.detail));
-    let para = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((app.scroll, 0))
-        .block(
-            Block::new()
-                .borders(Borders::NONE)
-                .padding(ratatui::widgets::Padding::horizontal(1)),
-        );
-    frame.render_widget(para, area);
+    let block = Block::new()
+        .borders(Borders::NONE)
+        .padding(ratatui::widgets::Padding::horizontal(1));
+    let inner = block.inner(area);
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+    // The text scrolls no further than to show its last line at the
+    // bottom, whether by the keys or the wheel.
+    let tall = para.line_count(inner.width);
+    app.scroll_max =
+        u16::try_from(tall.saturating_sub(usize::from(inner.height))).unwrap_or(u16::MAX);
+    app.scroll = app.scroll.min(app.scroll_max);
+    frame.render_widget(para.scroll((app.scroll, 0)).block(block), area);
 }
 
 /// A note's body as styled lines: headings bold, code dim, links coloured.
@@ -1866,6 +1925,7 @@ fn draw_help(frame: &mut Frame) {
         ("j k ↓ ↑", "move"),
         ("g G", "first, last"),
         ("J K PgDn PgUp ^d ^u", "scroll the ticket"),
+        ("wheel", "scroll the list or ticket under it"),
         ("/", "search names, titles and text"),
         ("f", "filter by status: open, all, then each"),
         ("t", "filter by kind"),
@@ -1915,7 +1975,7 @@ fn popup(area: Rect, width: u16, height: u16) -> Rect {
 /// tickets, for a dashboard.
 pub fn run(folder: Folder, access: Access) -> anyhow::Result<()> {
     let mut app = App::with(folder, access, recent::system_clock())?;
-    let mut terminal = ratatui::init();
+    let mut terminal = start();
     let result = (|| -> anyhow::Result<()> {
         loop {
             terminal.draw(|f| draw(f, &mut app))?;
@@ -1923,16 +1983,21 @@ pub fn run(folder: Folder, access: Access) -> anyhow::Result<()> {
                 app.tick();
                 continue;
             }
-            let Event::Key(key) = event::read()? else {
-                continue;
+            let key = match event::read()? {
+                Event::Key(key) => key,
+                Event::Mouse(m) => {
+                    app.mouse(m);
+                    continue;
+                }
+                _ => continue,
             };
             match app.key(key, &mut crate::id::draw) {
                 Action::None => {}
                 Action::Quit => return Ok(()),
                 Action::Edit(path) => {
-                    ratatui::restore();
+                    stop();
                     let status = edit(&path);
-                    terminal = ratatui::init();
+                    terminal = start();
                     terminal.clear()?;
                     if let Err(e) = status.and_then(|()| app.reload()) {
                         app.message = Some(format!("{e:#}"));
@@ -1946,8 +2011,30 @@ pub fn run(folder: Folder, access: Access) -> anyhow::Result<()> {
             }
         }
     })();
-    ratatui::restore();
+    stop();
     result
+}
+
+/// Takes over the terminal, with the mouse reported so the wheel scrolls
+/// the pane under it.
+fn start() -> ratatui::DefaultTerminal {
+    let terminal = ratatui::init();
+    // Without the mouse the viewer still works, with the wheel as the
+    // terminal sends it.
+    let _ = ratatui::crossterm::execute!(
+        std::io::stdout(),
+        ratatui::crossterm::event::EnableMouseCapture
+    );
+    terminal
+}
+
+/// Gives the terminal back as it was.
+fn stop() {
+    let _ = ratatui::crossterm::execute!(
+        std::io::stdout(),
+        ratatui::crossterm::event::DisableMouseCapture
+    );
+    ratatui::restore();
 }
 
 fn edit(path: &Path) -> anyhow::Result<()> {
@@ -3194,5 +3281,118 @@ mod tests {
                 "{h}\n{s}"
             );
         }
+    }
+
+    /// The crowded fixture, with a ticket first whose text is long enough to
+    /// scroll in any pane.
+    fn scrolling() -> (tempfile::TempDir, App) {
+        let (dir, _) = crowded();
+        let body: String = (1..=80)
+            .map(|n| format!("Line {n} of the text.\n"))
+            .collect();
+        fs::write(
+            dir.path().join("DCV-aaaa Long.md"),
+            format!("---\nid: DCV-aaaa\nstatus: draft\nkind: bug\ncreated: 1999-01-01T00:00:00Z\n---\n{body}"),
+        )
+        .unwrap();
+        let app = App::new(Folder::open(dir.path()).unwrap()).unwrap();
+        (dir, app)
+    }
+
+    fn wheel(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
+        app.mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    /// A point inside `area`, away from its edges.
+    fn inside(area: Rect) -> (u16, u16) {
+        (area.x + area.width / 2, area.y + area.height / 2)
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_pane_under_the_pointer() {
+        for (w, h, want) in [(85, 60, Split::Stacked), (200, 50, Split::Beside)] {
+            let (_d, mut app) = scrolling();
+            screen_at(&mut app, w, h);
+            assert_eq!(app.split, Some(want));
+            assert_eq!(app.selected().unwrap().id, "DCV-aaaa");
+            // Over the ticket: its text scrolls and the selection stays.
+            let (x, y) = inside(app.panes.detail);
+            wheel(&mut app, MouseEventKind::ScrollDown, x, y);
+            wheel(&mut app, MouseEventKind::ScrollDown, x, y);
+            assert_eq!(app.scroll, 6, "{w}x{h}");
+            assert_eq!(app.selected().unwrap().id, "DCV-aaaa", "{w}x{h}");
+            let s = screen_at(&mut app, w, h);
+            // Six lines down, past the title, its details and a blank line.
+            assert!(!s.contains("Line 3 of"), "{w}x{h}\n{s}");
+            assert!(s.contains("Line 4 of"), "{w}x{h}\n{s}");
+            wheel(&mut app, MouseEventKind::ScrollUp, x, y);
+            assert_eq!(app.scroll, 3, "{w}x{h}");
+            // Over the list: the selection moves, and the new ticket starts
+            // at its top.
+            let (x, y) = inside(app.panes.list);
+            wheel(&mut app, MouseEventKind::ScrollDown, x, y);
+            assert_eq!(app.selected().unwrap().id, "DCV-36", "{w}x{h}");
+            assert_eq!(app.scroll, 0, "{w}x{h}");
+            wheel(&mut app, MouseEventKind::ScrollUp, x, y);
+            assert_eq!(app.selected().unwrap().id, "DCV-aaaa", "{w}x{h}");
+            // Over neither, such as the key bar, nothing moves.
+            wheel(&mut app, MouseEventKind::ScrollDown, 0, h - 1);
+            assert_eq!(
+                (app.selected().unwrap().id.as_str(), app.scroll),
+                ("DCV-aaaa", 0),
+                "{w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_ticket_scrolls_no_further_than_its_end() {
+        for (w, h) in [(85, 60), (200, 50)] {
+            let (_d, mut app) = scrolling();
+            screen_at(&mut app, w, h);
+            let (x, y) = inside(app.panes.detail);
+            for _ in 0..100 {
+                wheel(&mut app, MouseEventKind::ScrollDown, x, y);
+            }
+            assert!(app.scroll > 0 && app.scroll == app.scroll_max, "{w}x{h}");
+            // The last line is on screen, at the bottom of the ticket.
+            let s = screen_at(&mut app, w, h);
+            let bottom = app.panes.detail.bottom() as usize - 1;
+            assert!(
+                s.lines().nth(bottom).unwrap().contains("Line 80 of"),
+                "{w}x{h}\n{s}"
+            );
+            // One notch up moves at once, not after the overshoot.
+            let before = app.scroll;
+            wheel(&mut app, MouseEventKind::ScrollUp, x, y);
+            assert_eq!(app.scroll, before - 3, "{w}x{h}");
+            // The keys stop at the same place.
+            press(&mut app, "JJJJJJJJJJJJ");
+            assert_eq!(app.scroll, app.scroll_max, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn the_wheel_does_nothing_on_the_board_or_in_a_picker() {
+        let (_d, mut app) = scrolling();
+        press(&mut app, "b");
+        screen_at(&mut app, 85, 60);
+        assert_eq!(app.panes, Panes::default());
+        for y in 0..60 {
+            wheel(&mut app, MouseEventKind::ScrollDown, 40, y);
+        }
+        press(&mut app, "b");
+        assert_eq!(app.selected().unwrap().id, "DCV-aaaa");
+        screen_at(&mut app, 85, 60);
+        press(&mut app, "s");
+        let (x, y) = inside(app.panes.list);
+        wheel(&mut app, MouseEventKind::ScrollDown, x, y);
+        assert_eq!(app.selected().unwrap().id, "DCV-aaaa");
+        assert!(matches!(app.mode, Mode::SetStatus { .. }));
     }
 }
