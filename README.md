@@ -21,6 +21,8 @@ tk release DCV-kqzv
 tk claims                       # who holds what, since when, last note
 tk doctor
 tk prime                        # a short summary for an agent's context
+tk ui                           # browse and change tickets in the terminal
+tk ui --watch                   # read-only dashboard: b board, w who has what
 tk skill                        # instructions for agents
 ```
 
@@ -96,3 +98,11 @@ with it; `tk prime --hook` prints the settings to put in the project's
   }
 }
 ```
+
+`tk ui --watch` is meant to stay open on a second screen. Keys that change
+tickets are off, a ticket that changed in the last five minutes carries a
+dot (bright for the first minute), the bar names the latest change, such as
+`DCV-kqzv: todo → doing, 20s ago`, and the title says how long since the
+folder last changed. `b` shows a board, a column per open status and one of
+recently closed tickets, and `w` groups open tickets by assignee beside the
+ones that are ready and unclaimed. Both work without `--watch` too.

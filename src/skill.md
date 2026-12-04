@@ -36,6 +36,7 @@ tk doctor                       # report duplicate ids, notes with no id, bad st
 tk config                       # the folder's prefix, statuses, kinds and priorities
 tk prime                        # a short summary: rules, claims, top ready, blocked
 tk prime --hook                 # the Claude Code settings that run tk prime at session start
+tk ui --watch                   # for the user: a read-only dashboard; agents don't need it
 ```
 
 `tk prime` prints a markdown summary of the folder under about 40 lines:

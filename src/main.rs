@@ -135,7 +135,11 @@ enum Command {
     /// Print the folder's config
     Config,
     /// Browse and change tickets in the terminal
-    Ui,
+    Ui {
+        /// Read-only, for a dashboard: keys that change tickets are off
+        #[arg(long)]
+        watch: bool,
+    },
     /// Print the instructions for agents
     Skill,
     /// Open tickets nobody has claimed whose blockers are all closed
@@ -201,7 +205,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     };
     match cli.command {
         Command::Skill => print!("{}", include_str!("skill.md")),
-        Command::Ui => ticketmaster::ui::run(open()?)?,
+        Command::Ui { watch } => ticketmaster::ui::run(
+            open()?,
+            if watch {
+                ticketmaster::ui::Access::ReadOnly
+            } else {
+                ticketmaster::ui::Access::ReadWrite
+            },
+        )?,
         Command::Init { prefix } => {
             let dir = cli.dir.clone().unwrap_or(cwd.clone());
             let path = dir.join(config::FILE);

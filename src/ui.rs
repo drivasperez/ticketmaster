@@ -17,7 +17,33 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::folder::{Draw, Folder, NewTicket, Scope, Ticket};
+use crate::recent::{self, Clock, Fade};
 use crate::short::Shorts;
+
+/// Whether the viewer may change tickets. `tk ui --watch` is read-only, so
+/// a stray key on a dashboard changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    ReadWrite,
+    ReadOnly,
+}
+
+/// How the tickets are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arrange {
+    /// A list beside the selected ticket.
+    List,
+    /// A column per open status, and one of recently closed tickets.
+    Board,
+    /// A column per assignee, and one of ready, unclaimed tickets.
+    Who,
+}
+
+/// How many closed tickets the board's last column shows.
+const RECENTLY_CLOSED: usize = 10;
+
+/// How many changes the viewer remembers.
+const EVENTS: usize = 100;
 
 /// Which tickets the list shows, by status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +121,13 @@ pub struct App {
     undo: Vec<Change>,
     /// How much of each ticket's name to type, to highlight it.
     shorts: Shorts,
+    access: Access,
+    arrange: Arrange,
+    clock: Clock,
+    /// When each note last changed on disk, beside `tickets`.
+    modified: Vec<Option<jiff::Timestamp>>,
+    /// Changes noticed between reloads, oldest first.
+    events: Vec<recent::Event>,
 }
 
 /// A status change made in the viewer.
@@ -107,6 +140,11 @@ struct Change {
 
 impl App {
     pub fn new(folder: Folder) -> anyhow::Result<App> {
+        App::with(folder, Access::ReadWrite, recent::system_clock())
+    }
+
+    /// A viewer with the given access, telling the time by `clock`.
+    pub fn with(folder: Folder, access: Access, clock: Clock) -> anyhow::Result<App> {
         let mut app = App {
             folder,
             tickets: vec![],
@@ -128,9 +166,44 @@ impl App {
             seen: vec![],
             undo: vec![],
             shorts: Shorts::default(),
+            access,
+            arrange: Arrange::List,
+            clock,
+            modified: vec![],
+            events: vec![],
         };
         app.reload()?;
+        // The first read finds every ticket; none of them is a change.
+        app.events.clear();
         Ok(app)
+    }
+
+    /// The latest change noticed to the ticket named `id`, if any.
+    fn last_event(&self, id: &str) -> Option<&recent::Event> {
+        self.events.iter().rev().find(|e| e.id == id)
+    }
+
+    /// How a ticket's recent-change mark looks now.
+    fn fade(&self, id: &str) -> Fade {
+        self.last_event(id).map_or(Fade::Gone, |e| {
+            Fade::of((self.clock)().duration_since(e.at))
+        })
+    }
+
+    /// When anything in the folder last changed: the newest note on disk or
+    /// change noticed, whichever is later.
+    fn last_change(&self) -> Option<jiff::Timestamp> {
+        let disk = self.modified.iter().flatten().max().copied();
+        let seen = self.events.last().map(|e| e.at);
+        disk.max(seen)
+    }
+
+    /// Fails in a read-only viewer.
+    fn writable(&self) -> anyhow::Result<()> {
+        if self.access == Access::ReadOnly {
+            anyhow::bail!("watching: tickets can't be changed here");
+        }
+        Ok(())
     }
 
     pub fn selected(&self) -> Option<&Ticket> {
@@ -150,7 +223,8 @@ impl App {
 
     /// Reads every ticket and its text.
     fn load(&mut self) -> anyhow::Result<()> {
-        self.tickets = self.folder.list(Scope::All)?;
+        let old = std::mem::replace(&mut self.tickets, self.folder.list(Scope::All)?);
+        let old_texts = std::mem::take(&mut self.texts);
         self.texts = self
             .tickets
             .iter()
@@ -167,6 +241,23 @@ impl App {
             .collect();
         self.seen = signature(&self.folder.dir);
         self.shorts = Shorts::new(&self.folder.config.prefix, &self.tickets);
+        self.modified = self
+            .tickets
+            .iter()
+            .map(|t| {
+                self.seen
+                    .iter()
+                    .find(|(p, _)| *p == t.path)
+                    .and_then(|(_, m)| *m)
+                    .and_then(|m| jiff::Timestamp::try_from(m).ok())
+            })
+            .collect();
+        let now = (self.clock)();
+        for (id, what) in recent::changes(&old, &old_texts, &self.tickets, &self.texts) {
+            self.events.push(recent::Event { id, what, at: now });
+        }
+        let extra = self.events.len().saturating_sub(EVENTS);
+        self.events.drain(..extra);
         Ok(())
     }
 
@@ -261,6 +352,7 @@ impl App {
 
     /// Sets the selected ticket's status, remembering the change for undo.
     fn set_status(&mut self, next: String) -> anyhow::Result<()> {
+        self.writable()?;
         let Some(t) = self.selected() else {
             return Ok(());
         };
@@ -306,6 +398,7 @@ impl App {
 
     /// Sets the selected ticket's priority.
     fn set_priority(&mut self, next: String) -> anyhow::Result<()> {
+        self.writable()?;
         let Some(t) = self.selected() else {
             return Ok(());
         };
@@ -322,6 +415,7 @@ impl App {
     /// Takes back the last status change made here, unless the ticket has
     /// changed status since, and selects the ticket.
     fn undo(&mut self) -> anyhow::Result<()> {
+        self.writable()?;
         let Some(change) = self.undo.pop() else {
             self.message = Some("nothing to undo".into());
             return Ok(());
@@ -369,12 +463,17 @@ impl App {
             Statuses::All => true,
             Statuses::Only(s) => t.status.as_deref() == Some(s),
         };
+        status && self.matches_but_status(i)
+    }
+
+    /// Whether a ticket gets through the kind, assignee and search filters,
+    /// whatever its status: the board's columns are its statuses.
+    fn matches_but_status(&self, i: usize) -> bool {
+        let t = &self.tickets[i];
         let query = self.query.to_lowercase();
-        status
-            && self
-                .kind
-                .as_ref()
-                .is_none_or(|k| t.kind.as_ref() == Some(k))
+        self.kind
+            .as_ref()
+            .is_none_or(|k| t.kind.as_ref() == Some(k))
             && self
                 .assignee
                 .as_ref()
@@ -469,6 +568,87 @@ impl App {
                 .map(|n| (*n).clone()),
         };
         self.refilter(None);
+    }
+
+    /// Switches to `arrange`, or back to the list if it's showing.
+    fn toggle(&mut self, arrange: Arrange) {
+        self.arrange = if self.arrange == arrange {
+            Arrange::List
+        } else {
+            arrange
+        };
+    }
+
+    /// The board's columns: one per open status, in the config's order,
+    /// then the most recently changed closed tickets. Each is a title and
+    /// indexes into `tickets`, in list order.
+    fn board(&self) -> Vec<(String, Vec<usize>)> {
+        let config = &self.folder.config;
+        let passing: Vec<usize> = (0..self.tickets.len())
+            .filter(|&i| self.matches_but_status(i))
+            .collect();
+        let mut out: Vec<(String, Vec<usize>)> = config
+            .statuses
+            .iter()
+            .filter(|s| !config.is_closed(Some(s)))
+            .map(|s| {
+                let rows = passing
+                    .iter()
+                    .copied()
+                    .filter(|&i| self.tickets[i].status.as_deref() == Some(s))
+                    .collect();
+                (s.clone(), rows)
+            })
+            .collect();
+        let mut closed: Vec<usize> = passing
+            .into_iter()
+            .filter(|&i| config.is_closed(self.tickets[i].status.as_deref()))
+            .collect();
+        closed.sort_by_key(|&i| std::cmp::Reverse(self.changed_at(i)));
+        closed.truncate(RECENTLY_CLOSED);
+        out.push(("recently closed".into(), closed));
+        out
+    }
+
+    /// The columns grouped by assignee: one per name holding open tickets,
+    /// then the open tickets nobody holds whose blockers are all closed.
+    fn by_assignee(&self) -> Vec<(String, Vec<usize>)> {
+        let config = &self.folder.config;
+        let open: Vec<usize> = (0..self.tickets.len())
+            .filter(|&i| self.matches_but_status(i))
+            .filter(|&i| !config.is_closed(self.tickets[i].status.as_deref()))
+            .collect();
+        let mut names: Vec<&String> = open
+            .iter()
+            .filter_map(|&i| self.tickets[i].assignee.as_ref())
+            .collect();
+        names.sort();
+        names.dedup();
+        let mut out: Vec<(String, Vec<usize>)> = names
+            .into_iter()
+            .map(|n| {
+                let rows = open
+                    .iter()
+                    .copied()
+                    .filter(|&i| self.tickets[i].assignee.as_ref() == Some(n))
+                    .collect();
+                (format!("@{n}"), rows)
+            })
+            .collect();
+        let ready = open
+            .into_iter()
+            .filter(|&i| !self.folder.is_claimed(&self.tickets[i]) && self.blockers[i].is_empty())
+            .collect();
+        out.push(("ready, unclaimed".into(), ready));
+        out
+    }
+
+    /// When a ticket last changed: noticed here, or else its note's time.
+    fn changed_at(&self, i: usize) -> Option<jiff::Timestamp> {
+        let id = &self.tickets[i].id;
+        self.last_event(id)
+            .map(|e| e.at)
+            .max(self.modified.get(i).copied().flatten())
     }
 
     /// Handles a key. `draw` names new tickets.
@@ -622,7 +802,14 @@ impl App {
             Mode::Normal => {}
         }
         match key.code {
+            // Keys that change tickets are off in a read-only viewer.
+            KeyCode::Char('s' | 'p' | ']' | '[' | 'u' | 'n') if !ctrl => self.writable()?,
+            _ => {}
+        }
+        match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return Ok(Action::Quit),
+            KeyCode::Char('b') => self.toggle(Arrange::Board),
+            KeyCode::Char('w') => self.toggle(Arrange::Who),
             KeyCode::Char('c') if ctrl => return Ok(Action::Quit),
             KeyCode::Char('j') | KeyCode::Down => self.step(1),
             KeyCode::Char('k') | KeyCode::Up => self.step(-1),
@@ -768,6 +955,17 @@ fn status_style(app: &App, status: Option<&str>) -> Style {
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [main, bar] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
+    match app.arrange {
+        Arrange::List => draw_split(frame, app, main),
+        Arrange::Board => draw_columns(frame, app, main, &app.board(), "board"),
+        Arrange::Who => draw_columns(frame, app, main, &app.by_assignee(), "who"),
+    }
+    draw_bar(frame, app, bar);
+    draw_popup(frame, app);
+}
+
+/// The list beside the selected ticket.
+fn draw_split(frame: &mut Frame, app: &mut App, main: Rect) {
     // The list takes what its longest row needs, between 40% and 60%.
     let longest = app
         .shown
@@ -789,7 +987,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Layout::horizontal([Constraint::Length(list_w), Constraint::Min(1)]).areas(main);
     draw_list(frame, app, left);
     draw_detail(frame, app, right);
-    draw_bar(frame, app, bar);
+}
+
+/// Whatever the mode pops up over the rest.
+fn draw_popup(frame: &mut Frame, app: &App) {
     match &app.mode {
         Mode::Help => draw_help(frame),
         Mode::NewTitle(title) => {
@@ -918,7 +1119,10 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
                 .map(|a| format!(" @{a}"))
                 .unwrap_or_default();
             let blocked = !app.blockers[i].is_empty();
-            let title_room = room.saturating_sub(tree.chars().count() + who.chars().count());
+            let mark = mark_span(app, &t.id);
+            let title_room = room.saturating_sub(
+                tree.chars().count() + who.chars().count() + mark.content.chars().count(),
+            );
             let mut spans = name_spans(&app.shorts, &t.id);
             spans.push(Span::raw(" ".repeat(id_w - t.id.len() + 1)));
             spans.extend([
@@ -942,6 +1146,7 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     Span::raw(ellipsis(&t.title, title_room))
                 },
+                mark,
                 Span::raw(who).cyan(),
             ]);
             ListItem::new(Line::from(spans))
@@ -962,15 +1167,105 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
         filters.push(format!("/{}", app.query));
     }
     let title = format!(
-        " {} · {} of {} ",
+        " {} · {} of {}{} ",
         filters.join(" · "),
         app.shown.len(),
-        app.tickets.len()
+        app.tickets.len(),
+        since(app)
     );
     let list = List::new(items)
         .block(Block::new().borders(Borders::RIGHT).title(title))
         .highlight_style(Style::new().reversed());
     frame.render_stateful_widget(list, area, &mut app.list);
+}
+
+/// How long since anything in the folder changed, for a title, such as
+/// ` · changed 20s ago`, so a stalled dashboard shows.
+fn since(app: &App) -> String {
+    app.last_change()
+        .map(|at| {
+            format!(
+                " · changed {}",
+                recent::ago((app.clock)().duration_since(at))
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// A ticket's recent-change mark: a dot, bright for a minute, then dim,
+/// gone after five.
+fn mark_span(app: &App, id: &str) -> Span<'static> {
+    match app.fade(id) {
+        Fade::Fresh => Span::raw(" ●").yellow().bold(),
+        Fade::Fading => Span::raw(" ●").dark_gray(),
+        Fade::Gone => Span::raw(""),
+    }
+}
+
+/// Tickets in columns, each a title and its tickets, every ticket two lines:
+/// its name, priority, assignee and mark, then its title.
+fn draw_columns(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    columns: &[(String, Vec<usize>)],
+    name: &str,
+) {
+    let mut filters = vec![name.to_owned()];
+    if let Some(k) = &app.kind {
+        filters.push(k.clone());
+    }
+    if let Some(a) = &app.assignee {
+        filters.push(format!("@{a}"));
+    }
+    if !app.query.is_empty() || app.mode == Mode::Search {
+        filters.push(format!("/{}", app.query));
+    }
+    let outer = Block::new().borders(Borders::TOP).title(format!(
+        " {}{} ",
+        filters.join(" · "),
+        since(app)
+    ));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+    let n = columns.len().max(1) as u32;
+    let areas = Layout::horizontal((0..n).map(|_| Constraint::Ratio(1, n))).split(inner);
+    let priorities = !app.folder.config.priorities.is_empty();
+    for ((title, rows), &col) in columns.iter().zip(areas.iter()) {
+        let width = col.width.saturating_sub(2) as usize;
+        let mut lines: Vec<Line> = Vec::new();
+        for &i in rows {
+            let t = &app.tickets[i];
+            let mut first = name_spans(&app.shorts, &t.id);
+            if priorities {
+                first.push(
+                    Span::raw(format!(" {}", t.priority.as_deref().unwrap_or("-"))).dark_gray(),
+                );
+            }
+            if app.arrange == Arrange::Who {
+                let status = t.status.as_deref();
+                first.push(Span::styled(
+                    format!(" {}", status.unwrap_or("-")),
+                    status_style(app, status),
+                ));
+            } else if let Some(a) = &t.assignee {
+                first.push(Span::raw(format!(" @{a}")).cyan());
+            }
+            first.push(mark_span(app, &t.id));
+            lines.push(Line::from(first));
+            let title = Span::raw(format!("  {}", ellipsis(&t.title, width.saturating_sub(2))));
+            lines.push(Line::from(if app.blockers[i].is_empty() {
+                title
+            } else {
+                title.dark_gray()
+            }));
+        }
+        let block = Block::new()
+            .borders(Borders::RIGHT)
+            .title(format!(" {title} · {} ", rows.len()))
+            .padding(ratatui::widgets::Padding::horizontal(1));
+        frame.render_widget(Paragraph::new(lines).block(block), col);
+    }
 }
 
 /// A ticket's name as jj shows a change ID: the letters to type bold
@@ -1123,14 +1418,36 @@ fn inline_spans(line: &str) -> Vec<Span<'static>> {
     spans
 }
 
+/// The latest change noticed, such as `DCV-kqzv: todo → doing, 20s ago`.
+fn latest_change(app: &App) -> Option<String> {
+    let e = app.events.last()?;
+    let age = recent::ago((app.clock)().duration_since(e.at));
+    Some(format!("{}: {}, {age}", e.id, e.what))
+}
+
 fn draw_bar(frame: &mut Frame, app: &App, area: Rect) {
     let line = match (&app.message, &app.mode) {
         (Some(m), _) => Line::from(m.clone()).yellow(),
         (None, Mode::Search) => Line::from("type to search · Enter keep · Esc clear").dark_gray(),
-        (None, _) => Line::from(
-            "j/k move · / search · f status · t kind · a assignee · s status · u undo · n new · e edit · o Obsidian · ? help · q quit",
-        )
-        .dark_gray(),
+        (None, _) if app.access == Access::ReadOnly => {
+            let mut parts = vec!["watching".to_owned()];
+            parts.extend(latest_change(app));
+            parts.push("b board · w who · / search · ? help · q quit".into());
+            Line::from(parts.join(" · ")).dark_gray()
+        }
+        (None, _) => {
+            // A change from the last few minutes comes before the keys.
+            let fresh = latest_change(app).filter(|_| {
+                app.events.last().is_some_and(|e| {
+                    recent::Fade::of((app.clock)().duration_since(e.at)) != Fade::Gone
+                })
+            });
+            let keys = "j/k move · / search · f status · t kind · a assignee · s status · u undo · n new · b board · w who · e edit · o Obsidian · ? help · q quit";
+            match fresh {
+                Some(c) => Line::from(format!("{c} · {keys}")).dark_gray(),
+                None => Line::from(keys).dark_gray(),
+            }
+        }
     };
     let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
     let fitted = ellipsis(&text, area.width as usize);
@@ -1169,6 +1486,8 @@ fn draw_help(frame: &mut Frame) {
         ("e Enter", "edit in $EDITOR"),
         ("o", "open in Obsidian"),
         ("r", "reload (changes show by themselves)"),
+        ("b", "board: a column per status"),
+        ("w", "who: a column per assignee, and what's ready"),
         ("q Esc", "quit"),
     ];
     let lines: Vec<Line> = keys
@@ -1199,9 +1518,10 @@ fn popup(area: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
-/// Runs the viewer until the user quits.
-pub fn run(folder: Folder) -> anyhow::Result<()> {
-    let mut app = App::new(folder)?;
+/// Runs the viewer until the user quits. A read-only viewer changes no
+/// tickets, for a dashboard.
+pub fn run(folder: Folder, access: Access) -> anyhow::Result<()> {
+    let mut app = App::with(folder, access, recent::system_clock())?;
     let mut terminal = ratatui::init();
     let result = (|| -> anyhow::Result<()> {
         loop {
@@ -1588,9 +1908,12 @@ mod tests {
         app.reload().unwrap();
         let s = screen(&mut app);
         let row = s.lines().find(|l| l.starts_with("DCV-nnnn")).unwrap();
-        // The title stops short of the column's edge with an ellipsis.
+        // The title stops short of the column's edge with an ellipsis,
+        // before the mark that says the ticket is new since the viewer
+        // opened.
         let (list, _) = row.split_once('│').unwrap();
-        assert!(list.trim_end().ends_with('…'), "{row}");
+        let list = list.trim_end().trim_end_matches('●').trim_end();
+        assert!(list.ends_with('…'), "{row}");
     }
 
     #[test]
@@ -1771,5 +2094,244 @@ mod tests {
         press(&mut app, "a");
         assert_eq!(app.assignee, None);
         assert_eq!(ids(&app).len(), 4);
+    }
+    /// The fixture's folder in a viewer with `access` and a clock the test
+    /// sets, starting now.
+    fn watched(
+        access: Access,
+    ) -> (
+        tempfile::TempDir,
+        App,
+        std::rc::Rc<std::cell::Cell<jiff::Timestamp>>,
+    ) {
+        let (dir, _) = app();
+        let now = std::rc::Rc::new(std::cell::Cell::new(jiff::Timestamp::now()));
+        let clock = now.clone();
+        let app = App::with(
+            Folder::open(dir.path()).unwrap(),
+            access,
+            Box::new(move || clock.get()),
+        )
+        .unwrap();
+        (dir, app, now)
+    }
+
+    fn later(now: &std::cell::Cell<jiff::Timestamp>, secs: i64) {
+        now.set(now.get() + jiff::SignedDuration::from_secs(secs));
+    }
+
+    fn board_ids(app: &App, columns: &[(String, Vec<usize>)]) -> Vec<(String, Vec<String>)> {
+        columns
+            .iter()
+            .map(|(t, rows)| {
+                (
+                    t.clone(),
+                    rows.iter().map(|&i| app.tickets[i].id.clone()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn watching_turns_off_the_keys_that_change_tickets() {
+        let (dir, mut app, _) = watched(Access::ReadOnly);
+        let before: Vec<String> = ["DCV-kkkk Alpha", "DCV-llll Beta", "DCV-mmmm Gamma"]
+            .iter()
+            .map(|n| fs::read_to_string(dir.path().join(format!("{n}.md"))).unwrap())
+            .collect();
+        let s = screen(&mut app);
+        assert!(s.contains("watching"), "{s}");
+        for keys in ["s", "s\n", "]", "[", "p", "u", "n"] {
+            press(&mut app, keys);
+            assert_eq!(app.mode, Mode::Normal, "after {keys:?}");
+        }
+        press(&mut app, "s");
+        assert!(screen(&mut app).contains("watching: tickets can't be changed here"));
+        let after: Vec<String> = ["DCV-kkkk Alpha", "DCV-llll Beta", "DCV-mmmm Gamma"]
+            .iter()
+            .map(|n| fs::read_to_string(dir.path().join(format!("{n}.md"))).unwrap())
+            .collect();
+        assert_eq!(before, after);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4, "no new note");
+        // Moving, scrolling and the layouts still work.
+        press(&mut app, "j");
+        assert_eq!(app.selected().unwrap().id, "DCV-llll");
+        press(&mut app, "b");
+        assert_eq!(app.arrange, Arrange::Board);
+    }
+
+    #[test]
+    fn a_ticket_changed_on_disk_is_marked_and_the_bar_names_the_change() {
+        let (dir, mut app, now) = watched(Access::ReadOnly);
+        assert!(!screen(&mut app).contains('●'));
+        // Another agent claims Alpha.
+        Folder::open(dir.path())
+            .unwrap()
+            .set(
+                "kkkk",
+                &[
+                    ("status".into(), "doing".into()),
+                    ("assignee".into(), "claude-2".into()),
+                ],
+            )
+            .unwrap();
+        assert!(app.reload_if_changed().unwrap());
+        later(&now, 20);
+        let s = screen(&mut app);
+        assert!(
+            s.contains("DCV-kkkk: todo → doing, claimed by claude-2, 20s ago"),
+            "{s}"
+        );
+        let row = s.lines().find(|l| l.starts_with("DCV-kkkk")).unwrap();
+        assert!(row.contains("Alpha ● @claude-2"), "{row}");
+        let beta = s.lines().find(|l| l.starts_with("DCV-llll")).unwrap();
+        assert!(!beta.contains('●'), "{beta}");
+        // The title says how long since the folder changed: the note's
+        // time, a moment after the test's clock started, or the change's.
+        assert!(
+            s.contains("changed 20s ago") || s.contains("changed 19s ago"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn the_mark_dims_after_a_minute_and_goes_after_five() {
+        let (dir, mut app, now) = watched(Access::ReadOnly);
+        fs::write(
+            dir.path().join("DCV-nnnn New.md"),
+            "---\nid: DCV-nnnn\nstatus: todo\nkind: bug\n---\n",
+        )
+        .unwrap();
+        app.reload_if_changed().unwrap();
+        assert_eq!(app.fade("DCV-nnnn"), Fade::Fresh);
+        assert!(screen(&mut app).contains("DCV-nnnn: new, todo, 0s ago"));
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        let dot = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+            terminal.draw(|f| draw(f, app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let area = buffer.area;
+            (0..area.height)
+                .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+                .find(|&p| buffer[p].symbol() == "●")
+                .map(|p| buffer[p].fg)
+        };
+        assert_eq!(dot(&mut app, &mut terminal), Some(Color::Yellow));
+        later(&now, 61);
+        assert_eq!(dot(&mut app, &mut terminal), Some(Color::DarkGray));
+        later(&now, 4 * 60);
+        assert_eq!(dot(&mut app, &mut terminal), None);
+        assert_eq!(app.fade("DCV-nnnn"), Fade::Gone);
+        // The bar still names the last change in watch mode.
+        assert!(screen(&mut app).contains("DCV-nnnn: new, todo, 5m ago"));
+    }
+
+    #[test]
+    fn changes_made_before_the_viewer_opened_are_not_marked() {
+        let (_d, mut app, _) = watched(Access::ReadWrite);
+        assert!(app.events.is_empty());
+        let s = screen(&mut app);
+        assert!(!s.contains('●'), "{s}");
+        // The keys come first in a viewer that can change tickets.
+        assert!(s.lines().last().unwrap().starts_with("j/k move"), "{s}");
+    }
+
+    #[test]
+    fn b_puts_each_ticket_in_its_statuss_column() {
+        let (dir, mut app, _) = watched(Access::ReadOnly);
+        fs::write(
+            dir.path().join("DCV-nnnn Sketch.md"),
+            "---\nid: DCV-nnnn\nstatus: draft\nkind: bug\nassignee: claude-3\n---\n",
+        )
+        .unwrap();
+        app.reload().unwrap();
+        press(&mut app, "b");
+        assert_eq!(
+            board_ids(&app, &app.board()),
+            [
+                ("draft".into(), vec!["DCV-nnnn".to_owned()]),
+                ("todo".into(), vec!["DCV-kkkk".into()]),
+                ("doing".into(), vec!["DCV-llll".into()]),
+                ("recently closed".into(), vec!["DCV-mmmm".into()]),
+            ]
+        );
+        let s = screen(&mut app);
+        assert!(s.contains("board · changed"), "{s}");
+        // Each heading sits over its tickets: Beta under doing.
+        let lines: Vec<&str> = s.lines().collect();
+        let heading = lines.iter().find(|l| l.contains(" doing · 1")).unwrap();
+        let col = heading.find(" doing · 1").unwrap();
+        let row = lines.iter().find(|l| l.contains("DCV-llll")).unwrap();
+        let at = row.find("DCV-llll").unwrap();
+        assert!(at > col.saturating_sub(3) && at < col + 10, "{s}");
+        assert!(s.contains("DCV-nnnn @claude-3"), "{s}");
+        assert!(s.contains("recently closed · 1"), "{s}");
+        // b again is the list.
+        press(&mut app, "b");
+        assert_eq!(app.arrange, Arrange::List);
+    }
+
+    #[test]
+    fn the_board_keeps_the_most_recently_closed_tickets() {
+        let (dir, mut app, _) = watched(Access::ReadOnly);
+        for n in 0..(RECENTLY_CLOSED + 2) {
+            let id = format!("DCV-c{:03}", n);
+            fs::write(
+                dir.path().join(format!("{id} Closed.md")),
+                format!("---\nid: {id}\nstatus: done\nkind: bug\n---\n"),
+            )
+            .unwrap();
+        }
+        app.reload().unwrap();
+        // One closes now, after the viewer saw the others.
+        app.folder
+            .set("llll", &[("status".into(), "done".into())])
+            .unwrap();
+        app.reload().unwrap();
+        let board = app.board();
+        let (title, closed) = board.last().unwrap();
+        assert_eq!(title, "recently closed");
+        assert_eq!(closed.len(), RECENTLY_CLOSED);
+        assert_eq!(app.tickets[closed[0]].id, "DCV-llll");
+    }
+
+    #[test]
+    fn w_groups_open_tickets_by_assignee_and_lists_whats_ready() {
+        let (dir, mut app, _) = watched(Access::ReadOnly);
+        let note = |name: &str, front: &str| {
+            let id = name.split(' ').next().unwrap();
+            fs::write(
+                dir.path().join(format!("{name}.md")),
+                format!("---\nid: {id}\nkind: bug\n{front}---\n"),
+            )
+            .unwrap();
+        };
+        note("DCV-nnnn Held by a", "status: doing\nassignee: agent-a\n");
+        note("DCV-oooo Held by b", "status: doing\nassignee: agent-b\n");
+        note(
+            "DCV-pppp Waiting",
+            "status: todo\nblocked_by:\n  - \"[[DCV-kkkk Alpha]]\"\n",
+        );
+        note("DCV-qqqq Done by a", "status: done\nassignee: agent-a\n");
+        app.reload().unwrap();
+        press(&mut app, "w");
+        assert_eq!(app.arrange, Arrange::Who);
+        assert_eq!(
+            board_ids(&app, &app.by_assignee()),
+            [
+                ("@agent-a".into(), vec!["DCV-nnnn".to_owned()]),
+                ("@agent-b".into(), vec!["DCV-oooo".into()]),
+                (
+                    "ready, unclaimed".into(),
+                    vec!["DCV-kkkk".into(), "DCV-llll".into()]
+                ),
+            ]
+        );
+        let s = screen(&mut app);
+        assert!(s.contains("who · changed"), "{s}");
+        assert!(s.contains("@agent-a · 1"), "{s}");
+        assert!(s.contains("ready, unclaimed · 2"), "{s}");
+        assert!(s.contains("DCV-nnnn doing"), "{s}");
+        press(&mut app, "b");
+        assert_eq!(app.arrange, Arrange::Board);
     }
 }
