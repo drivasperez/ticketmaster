@@ -111,7 +111,10 @@ enum Mode {
     SetPriority {
         pick: usize,
     },
-    Help,
+    /// The keys, scrolled down this many lines.
+    Help {
+        scroll: u16,
+    },
 }
 
 /// What the terminal loop has to do after a key.
@@ -178,6 +181,8 @@ pub struct App {
     panes: Panes,
     /// How far the ticket's text can scroll at the last draw's width.
     scroll_max: u16,
+    /// How far the help can scroll at the last draw's size.
+    help_max: u16,
 }
 
 /// A status change made in the viewer.
@@ -226,6 +231,7 @@ impl App {
             split: None,
             panes: Panes::default(),
             scroll_max: u16::MAX,
+            help_max: 0,
         };
         app.reload()?;
         // The first read finds every ticket; none of them is a change.
@@ -788,8 +794,21 @@ impl App {
     fn handle(&mut self, key: KeyEvent, draw: Draw) -> anyhow::Result<Action> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match &mut self.mode {
-            Mode::Help => {
-                self.mode = Mode::Normal;
+            Mode::Help { scroll } => {
+                // Help that doesn't fit the pane scrolls; any other key, or
+                // any key when it fits, closes it.
+                let max = self.help_max;
+                match key.code {
+                    KeyCode::Char('j' | 'J' | ' ') | KeyCode::Down | KeyCode::PageDown
+                        if max > 0 =>
+                    {
+                        *scroll = (*scroll + 1).min(max);
+                    }
+                    KeyCode::Char('k' | 'K') | KeyCode::Up | KeyCode::PageUp if max > 0 => {
+                        *scroll = scroll.saturating_sub(1);
+                    }
+                    _ => self.mode = Mode::Normal,
+                }
                 return Ok(Action::None);
             }
             Mode::Search => {
@@ -966,7 +985,7 @@ impl App {
             KeyCode::Char('u') => self.undo()?,
             KeyCode::Char('n') => self.mode = Mode::NewTitle(String::new()),
             KeyCode::Char('r') => self.reload()?,
-            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('?') => self.mode = Mode::Help { scroll: 0 },
             KeyCode::Char('e') | KeyCode::Enter => {
                 if let Some(t) = self.selected() {
                     return Ok(Action::Edit(t.path.clone()));
@@ -1292,9 +1311,12 @@ fn draw_split(frame: &mut Frame, app: &mut App, main: Rect, split: Split) {
 }
 
 /// Whatever the mode pops up over the rest.
-fn draw_popup(frame: &mut Frame, app: &App) {
+fn draw_popup(frame: &mut Frame, app: &mut App) {
+    if let Mode::Help { scroll } = app.mode {
+        app.help_max = draw_help(frame, scroll);
+        return;
+    }
     match &app.mode {
-        Mode::Help => draw_help(frame),
         Mode::NewTitle(title) => {
             let area = popup(frame.area(), 60, 3);
             frame.render_widget(Clear, area);
@@ -1373,7 +1395,7 @@ fn draw_popup(frame: &mut Frame, app: &App) {
                 &mut state,
             );
         }
-        Mode::Normal | Mode::Search => {}
+        Mode::Normal | Mode::Search | Mode::Help { .. } => {}
     }
 }
 
@@ -1556,9 +1578,14 @@ fn draw_columns(
         .collect();
     let priorities = !app.folder.config.priorities.is_empty();
     for ((title, rows), &col) in columns.iter().zip(areas.iter()) {
+        // The heading has the column's width but for its rule.
         let block = Block::new()
             .borders(Borders::RIGHT)
-            .title(format!(" {title} · {} ", rows.len()))
+            .title(heading(
+                title,
+                rows.len(),
+                usize::from(col.width.saturating_sub(1)),
+            ))
             .padding(ratatui::widgets::Padding::horizontal(1));
         let room = block.inner(col);
         let width = room.width as usize;
@@ -1602,6 +1629,14 @@ fn draw_columns(
         }
         frame.render_widget(Paragraph::new(lines).block(block), col);
     }
+}
+
+/// A column's heading, ` label · count `, in `width` cells: a label too
+/// long for it is cut, ending in …, and the count is always whole.
+fn heading(label: &str, count: usize, width: usize) -> String {
+    let count = format!(" · {count} ");
+    let room = width.saturating_sub(count.chars().count() + 1);
+    format!(" {}{count}", ellipsis(label, room))
 }
 
 /// A ticket's name as jj shows a change ID, bare: the letters to type bold
@@ -1920,44 +1955,113 @@ fn ellipsis(text: &str, width: usize) -> String {
     out
 }
 
-fn draw_help(frame: &mut Frame) {
-    let keys = [
-        ("j k ↓ ↑", "move"),
-        ("g G", "first, last"),
-        ("J K PgDn PgUp ^d ^u", "scroll the ticket"),
-        ("wheel", "scroll the list or ticket under it"),
-        ("/", "search names, titles and text"),
-        ("f", "filter by status: open, all, then each"),
-        ("t", "filter by kind"),
-        ("a", "filter by assignee"),
-        ("z", "fold or unfold a parent's children"),
-        ("s", "pick a status (1–9 or Enter)"),
-        ("] [", "next or previous status"),
-        ("p", "pick a priority (1–9 or Enter)"),
-        ("u", "undo the last status change"),
-        ("n", "new ticket"),
-        ("e Enter", "edit in $EDITOR"),
-        ("o", "open in Obsidian"),
-        ("r", "reload (changes show by themselves)"),
-        ("b", "board: a column per status (b again: list)"),
-        ("w", "who: by assignee, and what's ready (w: list)"),
-        ("q Esc", "quit"),
-    ];
-    let lines: Vec<Line> = keys
-        .iter()
-        .map(|(k, what)| {
-            Line::from(vec![
-                Span::raw(format!("{k:>20}  ")).bold(),
-                Span::raw(*what),
-            ])
-        })
-        .collect();
-    let area = popup(frame.area(), 64, lines.len() as u16 + 2);
+/// The keys the help lists, and what each does.
+const HELP: &[(&str, &str)] = &[
+    ("j k ↓ ↑", "move"),
+    ("g G", "first, last"),
+    ("J K PgDn PgUp ^d ^u", "scroll the ticket"),
+    ("wheel", "scroll the list or ticket under it"),
+    ("/", "search names, titles and text"),
+    ("f", "filter by status: open, all, then each"),
+    ("t", "filter by kind"),
+    ("a", "filter by assignee"),
+    ("z", "fold or unfold a parent's children"),
+    ("s", "pick a status (1–9 or Enter)"),
+    ("] [", "next or previous status"),
+    ("p", "pick a priority (1–9 or Enter)"),
+    ("u", "undo the last status change"),
+    ("n", "new ticket"),
+    ("e Enter", "edit in $EDITOR"),
+    ("o", "open in Obsidian"),
+    ("r", "reload (changes show by themselves)"),
+    ("b", "board: a column per status (b again: list)"),
+    ("w", "who: by assignee, and what's ready (w: list)"),
+    ("q Esc", "quit"),
+];
+
+/// The widest the help gets.
+const HELP_WIDTH: u16 = 64;
+
+/// What each key does gets at least this many columns beside the keys, or
+/// the keys go on lines of their own.
+const HELP_TEXT_MIN: usize = 24;
+
+/// The help's lines, `width` wide: each key right-aligned in a column
+/// before what it does, which wraps under itself. Too narrow for that, each
+/// key is on a line of its own with what it does below it, indented.
+fn help_lines(width: usize) -> Vec<Line<'static>> {
+    let keys = HELP.iter().map(|k| k.0.chars().count()).max().unwrap_or(0);
+    let mut out = Vec::new();
+    if width >= keys + 2 + HELP_TEXT_MIN {
+        let room = width - keys - 2;
+        for (k, what) in HELP {
+            for (n, part) in wrap_words(what, room).into_iter().enumerate() {
+                let key = if n == 0 { *k } else { "" };
+                out.push(Line::from(vec![
+                    Span::raw(format!("{key:>keys$}  ")).bold(),
+                    Span::raw(part),
+                ]));
+            }
+        }
+    } else {
+        for (k, what) in HELP {
+            out.push(Line::from(Span::raw(ellipsis(k, width)).bold()));
+            for part in wrap_words(what, width.saturating_sub(2)) {
+                out.push(Line::from(format!("  {part}")));
+            }
+        }
+    }
+    out
+}
+
+/// `text` filled into lines `width` wide, broken at its spaces. A word
+/// wider than a line is broken where it reaches the edge.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ').filter(|w| !w.is_empty()) {
+        let fits = line.chars().count() + 1 + word.chars().count() <= width;
+        if !line.is_empty() && fits {
+            line.push(' ');
+            line.push_str(word);
+            continue;
+        }
+        if !line.is_empty() {
+            out.push(std::mem::take(&mut line));
+        }
+        let mut chars: Vec<char> = word.chars().collect();
+        while chars.len() > width {
+            out.push(chars.drain(..width).collect());
+        }
+        line = chars.into_iter().collect();
+    }
+    if !line.is_empty() || out.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
+/// Draws the help over the pane, as wide as it fits and scrolled down
+/// `scroll` lines, and gives how far it can scroll.
+fn draw_help(frame: &mut Frame, scroll: u16) -> u16 {
+    let width = HELP_WIDTH.min(frame.area().width);
+    let lines = help_lines(usize::from(width.saturating_sub(2)));
+    let tall = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let area = popup(frame.area(), width, tall.saturating_add(2));
+    let max = tall.saturating_sub(area.height.saturating_sub(2));
+    let mut block = Block::bordered().title(" Keys ");
+    if max > 0 {
+        block = block.title_bottom(" j/k scroll ");
+    }
     frame.render_widget(Clear, area);
     frame.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(" Keys ")),
+        Paragraph::new(lines)
+            .scroll((scroll.min(max), 0))
+            .block(block),
         area,
     );
+    max
 }
 
 fn popup(area: Rect, width: u16, height: u16) -> Rect {
@@ -1975,44 +2079,59 @@ fn popup(area: Rect, width: u16, height: u16) -> Rect {
 /// tickets, for a dashboard.
 pub fn run(folder: Folder, access: Access) -> anyhow::Result<()> {
     let mut app = App::with(folder, access, recent::system_clock())?;
+    // ratatui's panic hook gives back the screen but not the mouse, so
+    // without this a panic leaves the shell receiving mouse escapes.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        stop();
+        previous(info);
+    }));
+    // However `run` ends, by `?`, a return or a panic, the terminal is given
+    // back.
+    let _give_back = OnDrop(stop);
     let mut terminal = start();
-    let result = (|| -> anyhow::Result<()> {
-        loop {
-            terminal.draw(|f| draw(f, &mut app))?;
-            if !event::poll(Duration::from_millis(500))? {
-                app.tick();
+    loop {
+        terminal.draw(|f| draw(f, &mut app))?;
+        if !event::poll(Duration::from_millis(500))? {
+            app.tick();
+            continue;
+        }
+        let key = match event::read()? {
+            Event::Key(key) => key,
+            Event::Mouse(m) => {
+                app.mouse(m);
                 continue;
             }
-            let key = match event::read()? {
-                Event::Key(key) => key,
-                Event::Mouse(m) => {
-                    app.mouse(m);
-                    continue;
+            _ => continue,
+        };
+        match app.key(key, &mut crate::id::draw) {
+            Action::None => {}
+            Action::Quit => return Ok(()),
+            Action::Edit(path) => {
+                stop();
+                let status = edit(&path);
+                terminal = start();
+                terminal.clear()?;
+                if let Err(e) = status.and_then(|()| app.reload()) {
+                    app.message = Some(format!("{e:#}"));
                 }
-                _ => continue,
-            };
-            match app.key(key, &mut crate::id::draw) {
-                Action::None => {}
-                Action::Quit => return Ok(()),
-                Action::Edit(path) => {
-                    stop();
-                    let status = edit(&path);
-                    terminal = start();
-                    terminal.clear()?;
-                    if let Err(e) = status.and_then(|()| app.reload()) {
-                        app.message = Some(format!("{e:#}"));
-                    }
-                }
-                Action::Obsidian(path) => {
-                    if let Err(e) = open_in_obsidian(&path) {
-                        app.message = Some(format!("{e:#}"));
-                    }
+            }
+            Action::Obsidian(path) => {
+                if let Err(e) = open_in_obsidian(&path) {
+                    app.message = Some(format!("{e:#}"));
                 }
             }
         }
-    })();
-    stop();
-    result
+    }
+}
+
+/// Runs a function when dropped, on any way out of a scope.
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 /// Takes over the terminal, with the mouse reported so the wheel scrolls
@@ -2028,13 +2147,15 @@ fn start() -> ratatui::DefaultTerminal {
     terminal
 }
 
-/// Gives the terminal back as it was.
+/// Gives the terminal back as it was. Safe to call more than once.
 fn stop() {
-    let _ = ratatui::crossterm::execute!(
-        std::io::stdout(),
-        ratatui::crossterm::event::DisableMouseCapture
-    );
+    release_mouse(&mut std::io::stdout());
     ratatui::restore();
+}
+
+/// Tells the terminal to stop reporting the mouse.
+fn release_mouse(out: &mut impl std::io::Write) {
+    let _ = ratatui::crossterm::execute!(out, ratatui::crossterm::event::DisableMouseCapture);
 }
 
 fn edit(path: &Path) -> anyhow::Result<()> {
@@ -3394,5 +3515,94 @@ mod tests {
         wheel(&mut app, MouseEventKind::ScrollDown, x, y);
         assert_eq!(app.selected().unwrap().id, "DCV-aaaa");
         assert!(matches!(app.mode, Mode::SetStatus { .. }));
+    }
+
+    #[test]
+    fn every_way_out_of_the_viewer_turns_the_mouse_off() {
+        // What `stop` sends, and the panic hook through it, ends capture.
+        let mut out = Vec::new();
+        release_mouse(&mut out);
+        let sent = String::from_utf8(out).unwrap();
+        assert!(sent.contains("\x1b[?1000l"), "{sent:?}");
+        // The guard in `run` gives the terminal back on an early return...
+        let stopped = std::cell::Cell::new(0);
+        let early = || -> anyhow::Result<()> {
+            let _give_back = OnDrop(|| stopped.set(stopped.get() + 1));
+            anyhow::bail!("the folder went away")
+        };
+        assert!(early().is_err());
+        assert_eq!(stopped.get(), 1);
+        // ...and on a panic, without ending the test.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _give_back = OnDrop(|| stopped.set(stopped.get() + 1));
+            panic!("a bug in the viewer");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(stopped.get(), 2);
+    }
+
+    #[test]
+    fn the_help_fits_a_narrow_pane_and_scrolls() {
+        let (_d, mut app) = app();
+        // Wide enough, each key sits beside what it does.
+        press(&mut app, "?");
+        let s = screen_at(&mut app, 100, 30);
+        assert!(s.contains("J K PgDn PgUp ^d ^u  scroll the ticket"), "{s}");
+        assert!(!s.contains("j/k scroll"), "{s}");
+        // Everything fits, so any key closes it.
+        press(&mut app, "j");
+        assert_eq!(app.mode, Mode::Normal);
+        // In 40 columns the popup is the pane's width, with every row whole
+        // between its borders, and it scrolls.
+        press(&mut app, "?");
+        let s = screen_at(&mut app, 40, 30);
+        let rows: Vec<&str> = s.lines().filter(|l| l.starts_with('│')).collect();
+        assert!(!rows.is_empty(), "{s}");
+        for row in &rows {
+            assert_eq!(row.chars().count(), 40, "{s}");
+            assert!(row.ends_with('│'), "{s}");
+        }
+        assert!(s.contains("j/k scroll"), "{s}");
+        assert!(s.contains("J K PgDn PgUp ^d ^u"), "{s}");
+        assert!(!s.contains("q Esc"), "{s}");
+        for _ in 0..100 {
+            press(&mut app, "j");
+        }
+        assert_eq!(
+            app.mode,
+            Mode::Help {
+                scroll: app.help_max
+            }
+        );
+        let s = screen_at(&mut app, 40, 30);
+        assert!(s.contains("q Esc"), "{s}");
+        press(&mut app, "k");
+        assert_eq!(
+            app.mode,
+            Mode::Help {
+                scroll: app.help_max - 1
+            }
+        );
+        press(&mut app, "x");
+        assert_eq!(app.mode, Mode::Normal);
+        // No line of the help is wider than it's asked to be.
+        for width in 10..70 {
+            for line in help_lines(width) {
+                assert!(line.width() <= width, "{width}: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn board_headings_keep_their_count_in_narrow_columns() {
+        assert_eq!(heading("todo", 14, 19), " todo · 14 ");
+        assert_eq!(heading("recently closed", 10, 19), " recently cl… · 10 ");
+        assert_eq!(heading("recently closed", 10, 6), "  · 10 ");
+        // Four columns of 20 cells across 80, the closed one included.
+        let (_d, mut app) = crowded();
+        press(&mut app, "b");
+        let s = screen_at(&mut app, 80, 24);
+        assert!(s.contains(" recently clo… · 1 "), "{s}");
+        assert!(s.contains(" todo · 14 "), "{s}");
     }
 }

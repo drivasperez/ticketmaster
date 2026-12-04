@@ -184,10 +184,12 @@ it was, so a resize doesn't flip it back and forth. A narrow list drops the
 priority and then shows the status as a coloured dot before it cuts titles.
 The key bar wraps onto a second line in a tall enough pane and otherwise
 keeps the most used keys and `? help`. The board and who views put their
-columns in rows when the pane is too narrow for them side by side, and a
-column with more tickets than room says how many more. The mouse wheel
-scrolls whichever pane is under the pointer: over the list it moves the
-selection, over the ticket it scrolls the text.
+columns in rows when the pane is too narrow for them side by side, a
+heading too long for its column is cut but keeps its count, and a column
+with more tickets than room says how many more. The help (`?`) is as wide
+as the pane allows and scrolls with `j` and `k` when it's taller. The mouse
+wheel scrolls whichever pane is under the pointer: over the list it moves
+the selection, over the ticket it scrolls the text.
 
 ## License
 
