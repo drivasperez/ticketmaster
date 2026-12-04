@@ -96,7 +96,10 @@ exits 3, so a script can tell it from a mistake, which exits 2.
 from whom, such as `Released by dan (held by claude-2 since
 2026-12-04T15:20:00Z).` Anyone may release anyone's claim, so a claim
 left by an agent that died can be recovered; releasing a ticket nobody holds
-fails. Closing a ticket keeps its assignee as a record.
+fails. Closing a ticket, by `tk set`, the viewer or anything else that sets
+its status, clears `claimed` in the same write and keeps `assignee` as a
+record of who did it. `tk doctor` reports a closed ticket that still has
+`claimed`, and `tk doctor --fix` removes that line and nothing else.
 `tk claims` lists the claims with their last note, `tk list --mine` shows
 yours, and `a` in `tk ui` filters by assignee. `tk doctor` reports claims
 with no claim or note for longer than `stale_claim` as probably abandoned;

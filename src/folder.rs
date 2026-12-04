@@ -234,6 +234,12 @@ pub enum Problem {
         /// When it was last touched: claimed or noted.
         since: String,
     },
+    /// A closed ticket that still has `claimed`, which closing it should
+    /// have cleared. `tk doctor --fix` clears it.
+    ClosedClaim {
+        path: PathBuf,
+        status: String,
+    },
 }
 
 impl std::fmt::Display for Problem {
@@ -302,6 +308,11 @@ impl std::fmt::Display for Problem {
                 "{}: claimed by {assignee} with nothing since {since}; probably abandoned (`tk release` or `tk claim --steal`)",
                 name(path)
             ),
+            Problem::ClosedClaim { path, status } => write!(
+                f,
+                "{}: {status} but still has `claimed` (`tk doctor --fix` clears it)",
+                name(path)
+            ),
         }
     }
 }
@@ -322,6 +333,15 @@ pub struct FieldChange {
 }
 
 /// What `doctor --fix` did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Fixed {
+    /// Notes given a new name.
+    pub renamed: Vec<Renamed>,
+    /// Closed tickets whose leftover `claimed` was cleared.
+    pub unclaimed: Vec<PathBuf>,
+}
+
+/// A note `doctor --fix` renamed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Renamed {
     pub from: PathBuf,
@@ -675,6 +695,21 @@ impl Folder {
             }
             text = note::set_field(&text, key, value);
         }
+        // Closing a ticket ends its claim; `assignee` stays as a record of
+        // who did the work.
+        if fields.iter().any(|(k, _)| k == "status")
+            && self
+                .config
+                .is_closed(note::field(&text, "status").as_deref())
+            && let Some(claimed) = note::field(&text, "claimed")
+        {
+            text = note::remove_field(&text, "claimed");
+            changes.push(FieldChange {
+                field: "claimed".into(),
+                from: Some(claimed),
+                to: String::new(),
+            });
+        }
         replace_note(&ticket.path, &text)?;
         Ok(Set {
             ticket: read_ticket(&ticket.path, &text).expect("setting fields keeps the id"),
@@ -901,6 +936,12 @@ impl Folder {
                 });
             }
         }
+        for t in tickets.iter().filter(|t| self.is_closed_but_claimed(t)) {
+            problems.push(Problem::ClosedClaim {
+                path: t.path.clone(),
+                status: t.status.clone().unwrap_or_default(),
+            });
+        }
         problems.sort_by_key(|p| match p {
             Problem::Duplicate { .. } => 0,
             Problem::NoId { .. } | Problem::Unreadable { .. } => 1,
@@ -911,10 +952,12 @@ impl Folder {
 
     /// Fixes what can be fixed without judgement: notes with no id get one,
     /// and of tickets sharing an id, all but the oldest get new ones. Links
-    /// to a renamed note in the folder are rewritten.
-    pub fn fix(&self, draw: Draw) -> anyhow::Result<Vec<Renamed>> {
+    /// to a renamed note in the folder are rewritten. Closed tickets lose a
+    /// leftover `claimed`.
+    pub fn fix(&self, draw: Draw) -> anyhow::Result<Fixed> {
         let _lock = Lock::take(&self.dir)?;
         let mut renamed = Vec::new();
+        let mut unclaimed = Vec::new();
         let Scan {
             tickets,
             strays,
@@ -974,7 +1017,22 @@ impl Folder {
             text = self.with_config_tags(&text);
             renamed.push(self.rename(&stray.path, &name, &name, &text)?);
         }
-        Ok(renamed)
+
+        // Renames above keep front matter, so read each note afresh at its
+        // current path.
+        for t in self.scan()?.tickets {
+            if self.is_closed_but_claimed(&t) {
+                let text = fs::read_to_string(&t.path)?;
+                replace_note(&t.path, &note::remove_field(&text, "claimed"))?;
+                unclaimed.push(t.path);
+            }
+        }
+        Ok(Fixed { renamed, unclaimed })
+    }
+
+    /// Whether a closed ticket still has `claimed`, which closing it clears.
+    fn is_closed_but_claimed(&self, t: &Ticket) -> bool {
+        t.claimed.is_some() && self.config.is_closed(t.status.as_deref())
     }
 
     /// Moves a note from elsewhere into the folder as a ticket.
@@ -2306,7 +2364,7 @@ mod tests {
             "---\nid: DCV-50\nstatus: todo\n---\n[[DCV-42 Newer]] and [[DCV-42 Older|old]]\n",
         )
         .unwrap();
-        let renamed = folder.fix(&mut draws(&["kqzv"])).unwrap();
+        let renamed = folder.fix(&mut draws(&["kqzv"])).unwrap().renamed;
         assert_eq!(renamed.len(), 1);
         assert_eq!(renamed[0].to.file_name().unwrap(), "DCV-kqzv Newer.md");
         assert_eq!(folder.find("kqzv").unwrap().title, "Newer");
@@ -2337,7 +2395,7 @@ mod tests {
         )
         .unwrap();
         fs::write(d.join("DCV-abcd Broken.md"), b"---\nid: \xff\n---\n").unwrap();
-        let renamed = folder.fix(&mut draws(&["abcd", "kqzv"])).unwrap();
+        let renamed = folder.fix(&mut draws(&["abcd", "kqzv"])).unwrap().renamed;
         assert_eq!(renamed.len(), 1);
         assert_eq!(renamed[0].to.file_name().unwrap(), "DCV-kqzv Newer.md");
         assert_eq!(
@@ -2352,7 +2410,7 @@ mod tests {
         let d = &folder.dir;
         fs::write(d.join("DCV-37 Review Mode.md"), "Batch sending.\n").unwrap();
         fs::write(d.join("Idea.md"), "---\nkind: feature\n---\nAn idea.\n").unwrap();
-        let mut renamed = folder.fix(&mut draws(&["kqzv"])).unwrap();
+        let mut renamed = folder.fix(&mut draws(&["kqzv"])).unwrap().renamed;
         renamed.sort_by(|a, b| a.to.cmp(&b.to));
         let names: Vec<_> = renamed
             .iter()
@@ -3123,6 +3181,91 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_claimed_ticket_clears_claimed_and_keeps_assignee() {
+        let (_d, folder) = folder();
+        ticket(
+            &folder,
+            "DCV-kkkk Job",
+            "doing",
+            "assignee: a\nclaimed: 2026-12-01T00:00:00Z\nkind: bug\n",
+        );
+        let set = folder
+            .set("kkkk", &[("status".into(), "done".into())])
+            .unwrap();
+        assert_eq!(
+            set.changes.last(),
+            Some(&FieldChange {
+                field: "claimed".into(),
+                from: Some("2026-12-01T00:00:00Z".into()),
+                to: String::new(),
+            })
+        );
+        let t = folder.find("kkkk").unwrap();
+        assert_eq!(t.claimed, None);
+        assert_eq!(t.assignee.as_deref(), Some("a"));
+        assert_eq!(
+            fs::read_to_string(&t.path).unwrap(),
+            "---\nid: DCV-kkkk\nstatus: done\nassignee: a\nkind: bug\n---\nProse.\n"
+        );
+        assert!(folder.problems().unwrap().is_empty());
+    }
+
+    #[test]
+    fn moving_between_open_statuses_or_setting_other_fields_keeps_claimed() {
+        let (_d, folder) = folder();
+        let front = "assignee: a\nclaimed: 2026-12-01T00:00:00Z\n";
+        ticket(&folder, "DCV-kkkk Job", "doing", front);
+        folder
+            .set("kkkk", &[("status".into(), "todo".into())])
+            .unwrap();
+        assert!(folder.find("kkkk").unwrap().claimed.is_some());
+        // A closed ticket's other fields can change without the claim going,
+        // so doctor still sees it.
+        ticket(&folder, "DCV-llll Old", "done", front);
+        folder
+            .set("llll", &[("kind".into(), "bug".into())])
+            .unwrap();
+        assert!(folder.find("llll").unwrap().claimed.is_some());
+    }
+
+    #[test]
+    fn doctor_reports_a_closed_ticket_still_claimed_and_fix_clears_only_that() {
+        let (_d, folder) = folder();
+        // Odd spacing, a comment and CRLF prose all stay byte for byte.
+        let before = "---\nid: DCV-kkkk\nstatus: done\nassignee:  a\nclaimed: 2026-12-01T00:00:00Z\n# keep me\nkind: bug\n---\nProse.\r\n\n## Notes\n\n- 2026-12-01 10:00Z a: Done.\n";
+        let path = folder.dir.join("DCV-kkkk Old.md");
+        fs::write(&path, before).unwrap();
+        // An open claim is no problem.
+        ticket(
+            &folder,
+            "DCV-llll Live",
+            "doing",
+            "assignee: b\nclaimed: 2099-01-01T00:00:00Z\n",
+        );
+        let problems = folder.problems().unwrap();
+        assert_eq!(
+            problems,
+            [Problem::ClosedClaim {
+                path: path.clone(),
+                status: "done".into()
+            }]
+        );
+        assert_eq!(
+            problems[0].to_string(),
+            "DCV-kkkk Old.md: done but still has `claimed` (`tk doctor --fix` clears it)"
+        );
+        let fixed = folder.fix(&mut draws(&[])).unwrap();
+        assert!(fixed.renamed.is_empty());
+        assert_eq!(fixed.unclaimed, std::slice::from_ref(&path));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            before.replace("claimed: 2026-12-01T00:00:00Z\n", "")
+        );
+        assert!(folder.find("llll").unwrap().claimed.is_some());
+        assert!(folder.problems().unwrap().is_empty());
+    }
+
+    #[test]
     fn closed_tickets_cannot_be_claimed_and_keep_their_assignee() {
         let (_d, folder) = folder();
         folder
@@ -3276,7 +3419,7 @@ mod tests {
         let text = "---\r\nid: DCV-kkkk\r\nstatus: todo\r\nkind: bug\r\ntags:\r\n  - dcv/ticket\r\n---\r\nBody.\r\n\r\n## Related\r\n\r\n- [[dcv]]\r\n";
         fs::write(&path, text).unwrap();
         assert!(folder.problems().unwrap().is_empty());
-        assert!(folder.fix(&mut draws(&[])).unwrap().is_empty());
+        assert!(folder.fix(&mut draws(&[])).unwrap().renamed.is_empty());
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
         folder
             .claim("kkkk", "agent", Steal::No, Blockers::Refuse, "T")
@@ -3329,7 +3472,7 @@ mod tests {
         let d = &folder.dir;
         fs::write(d.join(".DCV-kkkk Away.md.icloud"), b"bplist").unwrap();
         fs::write(d.join("DCV-kkkk Stray.md"), "Some notes.\n").unwrap();
-        let renamed = folder.fix(&mut draws(&["kkkk", "mmmm"])).unwrap();
+        let renamed = folder.fix(&mut draws(&["kkkk", "mmmm"])).unwrap().renamed;
         assert_eq!(renamed.len(), 1);
         assert_eq!(renamed[0].id, "DCV-mmmm");
         assert!(d.join("DCV-mmmm Stray.md").exists());

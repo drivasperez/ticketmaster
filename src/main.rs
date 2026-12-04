@@ -443,20 +443,21 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Doctor { fix, json } => {
             let folder = open()?;
             let fix = if fix { Fix::Apply } else { Fix::Report };
-            let renamed = match fix {
+            let fixed = match fix {
                 Fix::Apply => folder.fix(&mut id::draw)?,
-                Fix::Report => vec![],
+                Fix::Report => Default::default(),
             };
+            let renamed = &fixed.renamed;
             let problems = folder.problems()?;
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(
-                        &json!({ "renamed": renamed, "problems": problems })
+                        &json!({ "renamed": renamed, "unclaimed": fixed.unclaimed, "problems": problems })
                     )?
                 );
             } else {
-                for r in &renamed {
+                for r in renamed {
                     println!(
                         "renamed {} to {}",
                         r.from.file_name().unwrap_or_default().to_string_lossy(),
@@ -471,7 +472,13 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 for p in &problems {
                     println!("{p}");
                 }
-                if problems.is_empty() && renamed.is_empty() {
+                for p in &fixed.unclaimed {
+                    println!(
+                        "cleared claimed on {}",
+                        p.file_name().unwrap_or_default().to_string_lossy()
+                    );
+                }
+                if problems.is_empty() && renamed.is_empty() && fixed.unclaimed.is_empty() {
                     println!("All well.");
                 }
             }

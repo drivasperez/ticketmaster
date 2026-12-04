@@ -1919,6 +1919,25 @@ mod tests {
     }
 
     #[test]
+    fn picking_a_closed_status_clears_the_claim_and_keeps_the_assignee() {
+        let (_d, mut app) = app();
+        app.folder
+            .claim(
+                "kkkk",
+                "a",
+                crate::folder::Steal::No,
+                crate::folder::Blockers::Refuse,
+                "T",
+            )
+            .unwrap();
+        press(&mut app, "s4");
+        let t = app.folder.find("kkkk").unwrap();
+        assert_eq!(t.status.as_deref(), Some("done"));
+        assert_eq!(t.claimed, None);
+        assert_eq!(t.assignee.as_deref(), Some("a"));
+    }
+
+    #[test]
     fn p_picks_a_priority_where_the_folder_has_them() {
         let (_d, mut app) = app();
         press(&mut app, "p");

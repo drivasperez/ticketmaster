@@ -34,7 +34,7 @@ tk unblock DCV-lmxt DCV-kqzv
 tk blocked                      # open tickets waiting on an open blocker, and what they wait on
 tk doctor                       # report duplicate ids, notes with no id or that can't be read, bad statuses,
                                 # broken links, missing blockers, circles of blockers, claims gone quiet,
-                                # and notes iCloud hasn't downloaded
+                                # closed tickets still claimed, and notes iCloud hasn't downloaded
 tk config                       # the folder's prefix, statuses, kinds and priorities
 tk prime                        # a short summary: rules, claims, top ready, blocked (nothing if no folder)
 tk prime --hook                 # the Claude Code settings that run tk prime at session start
@@ -91,8 +91,8 @@ default), `assignee` to your name and `claimed` to now. If it fails because
 someone else holds the ticket, or because it waits on an open blocker, it
 exits with code 3 (other failures exit 2): pick another; don't `--force`
 unless the user asks. Release a ticket you stop working on without
-finishing; when you finish, set its status to done and leave the assignee
-as the record of who did it. `tk release` notes who
+finishing; when you finish, set its status to done, which clears `claimed`
+and leaves the assignee as the record of who did it. `tk release` notes who
 released the ticket and who held it, and fails on a ticket nobody holds.
 
 `tk doctor` reports a claim with no note for longer than `stale_claim` (24
