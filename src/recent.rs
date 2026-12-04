@@ -56,16 +56,37 @@ impl Fade {
 /// The changes from `old` to `new`, each ticket's whole note text beside it
 /// (`old_texts`, `new_texts`), as (name, what changed), in `new`'s order
 /// with removed tickets last.
+///
+/// A ticket is paired with the one at the same path, so notes that share an
+/// id (a duplicate, an iCloud conflict copy) are each compared with
+/// themselves. A ticket whose path is new is then paired with an unpaired
+/// one of the same id, so a renamed note is a change rather than a removal
+/// and an addition.
 pub fn changes(
     old: &[Ticket],
     old_texts: &[String],
     new: &[Ticket],
     new_texts: &[String],
 ) -> Vec<(String, String)> {
-    let find = |list: &[Ticket], id: &str| list.iter().position(|t| t.id == id);
+    let mut pair: Vec<Option<usize>> = new
+        .iter()
+        .map(|t| old.iter().position(|o| o.path == t.path))
+        .collect();
+    let mut taken = vec![false; old.len()];
+    for o in pair.iter().flatten() {
+        taken[*o] = true;
+    }
+    for (n, t) in new.iter().enumerate() {
+        if pair[n].is_none()
+            && let Some(o) = (0..old.len()).find(|&o| !taken[o] && old[o].id == t.id)
+        {
+            pair[n] = Some(o);
+            taken[o] = true;
+        }
+    }
     let mut out = Vec::new();
     for (n, t) in new.iter().enumerate() {
-        let what = match find(old, &t.id) {
+        let what = match pair[n] {
             None => Some(match &t.status {
                 Some(s) => format!("new, {s}"),
                 None => "new".to_owned(),
@@ -76,8 +97,8 @@ pub fn changes(
             out.push((t.id.clone(), what));
         }
     }
-    for t in old {
-        if find(new, &t.id).is_none() {
+    for (o, t) in old.iter().enumerate() {
+        if !taken[o] {
             out.push((t.id.clone(), "removed".to_owned()));
         }
     }
@@ -205,6 +226,38 @@ mod tests {
         assert_eq!(
             changes(&[a], &same, &[p], &other),
             [("DCV-a".into(), "priority - → p0".into())]
+        );
+    }
+
+    #[test]
+    fn notes_sharing_an_id_are_each_compared_with_themselves() {
+        // Regression: tickets were paired by id, so a duplicate was compared
+        // with the original on every reload and stayed marked as changed.
+        let a = ticket("DCV-a", "todo");
+        let mut copy = ticket("DCV-a", "doing");
+        copy.path = PathBuf::from("DCV-a (conflict).md");
+        let both = [a.clone(), copy.clone()];
+        let texts = vec!["one".to_owned(), "two".to_owned()];
+        assert!(changes(&both, &texts, &both, &texts).is_empty());
+        // A change to the copy is the copy's alone.
+        let mut copy2 = copy.clone();
+        copy2.status = Some("done".into());
+        assert_eq!(
+            changes(&both, &texts, &[a, copy2], &texts),
+            [("DCV-a".into(), "doing → done".into())]
+        );
+    }
+
+    #[test]
+    fn a_renamed_note_is_a_change_not_a_removal() {
+        let a = ticket("DCV-a", "todo");
+        let mut moved = a.clone();
+        moved.path = PathBuf::from("DCV-a New name.md");
+        moved.title = "New name".into();
+        let texts = vec![String::new()];
+        assert_eq!(
+            changes(&[a], &texts, &[moved], &texts),
+            [("DCV-a".into(), "renamed".into())]
         );
     }
 

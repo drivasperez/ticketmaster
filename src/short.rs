@@ -26,7 +26,7 @@ pub struct Shorts {
 impl Shorts {
     /// The shortest unique prefixes in a folder.
     pub fn of(folder: &Folder) -> anyhow::Result<Shorts> {
-        let (tickets, _) = folder.scan()?;
+        let tickets = folder.scan()?.tickets;
         Ok(Shorts::new(&folder.config, &tickets))
     }
 

@@ -131,4 +131,9 @@ dot (bright for the first minute), the bar names the latest change, such as
 `DCV-kqzv: todo → doing, 20s ago`, and the title says how long since the
 folder last changed. `b` shows a board, a column per open status and one of
 recently closed tickets, and `w` groups open tickets by assignee beside the
-ones that are ready and unclaimed. Both work without `--watch` too.
+ones that are ready and unclaimed. Both work without `--watch` too; they
+show no selection, so the keys that act on one ticket (`s`, `p`, `[`, `]`,
+`e`, `o`, `z`) work only in the list. A note that can't be read, such as one
+caught mid-sync or that isn't UTF-8, is left out and named in the bar rather
+than stopping the viewer, and every command skips it the same way while
+`tk doctor` reports it.

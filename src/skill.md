@@ -32,8 +32,8 @@ tk list --mine --as claude-2    # the tickets assigned to you
 tk block DCV-lmxt DCV-kqzv      # DCV-kqzv must close before DCV-lmxt can start
 tk unblock DCV-lmxt DCV-kqzv
 tk blocked                      # open tickets waiting on an open blocker, and what they wait on
-tk doctor                       # report duplicate ids, notes with no id, bad statuses, broken links,
-                                # missing blockers, circles of blockers, and claims gone quiet
+tk doctor                       # report duplicate ids, notes with no id or that can't be read, bad statuses,
+                                # broken links, missing blockers, circles of blockers, and claims gone quiet
 tk config                       # the folder's prefix, statuses, kinds and priorities
 tk prime                        # a short summary: rules, claims, top ready, blocked (nothing if no folder)
 tk prime --hook                 # the Claude Code settings that run tk prime at session start

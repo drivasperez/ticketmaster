@@ -16,7 +16,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::folder::{Draw, Folder, NewTicket, Scope, Ticket};
+use crate::folder::{Draw, Folder, NewTicket, Ticket, Unreadable};
 use crate::recent::{self, Clock, Fade};
 use crate::short::Shorts;
 
@@ -128,6 +128,11 @@ pub struct App {
     modified: Vec<Option<jiff::Timestamp>>,
     /// Changes noticed between reloads, oldest first.
     events: Vec<recent::Event>,
+    /// Notes the last read couldn't read, left out of the tickets.
+    unreadable: Vec<Unreadable>,
+    /// The bar's message for a reload on an idle tick that failed, so it
+    /// leaves the bar once a read works again.
+    reload_error: Option<String>,
 }
 
 /// A status change made in the viewer.
@@ -171,6 +176,8 @@ impl App {
             clock,
             modified: vec![],
             events: vec![],
+            unreadable: vec![],
+            reload_error: None,
         };
         app.reload()?;
         // The first read finds every ticket; none of them is a change.
@@ -223,7 +230,11 @@ impl App {
 
     /// Reads every ticket and its text.
     fn load(&mut self) -> anyhow::Result<()> {
-        let old = std::mem::replace(&mut self.tickets, self.folder.list(Scope::All)?);
+        let scan = self.folder.scan()?;
+        let mut tickets = scan.tickets;
+        self.folder.sort(&mut tickets);
+        self.unreadable = scan.unreadable;
+        let old = std::mem::replace(&mut self.tickets, tickets);
         let old_texts = std::mem::take(&mut self.texts);
         self.texts = self
             .tickets
@@ -268,6 +279,27 @@ impl App {
         }
         self.reload()?;
         Ok(true)
+    }
+
+    /// Reloads on an idle tick if the folder changed. A read that fails
+    /// (the folder mid-sync, say) goes to the bar and is tried again on the
+    /// next tick rather than ending the viewer, and its message leaves the
+    /// bar once a read works again.
+    pub fn tick(&mut self) {
+        match self.reload_if_changed() {
+            Ok(_) => {
+                if let Some(e) = self.reload_error.take()
+                    && self.message.as_ref() == Some(&e)
+                {
+                    self.message = None;
+                }
+            }
+            Err(e) => {
+                let m = format!("{e:#}");
+                self.message = Some(m.clone());
+                self.reload_error = Some(m);
+            }
+        }
     }
 
     fn refilter(&mut self, keep: Option<&str>) {
@@ -441,12 +473,19 @@ impl App {
         self.load()?;
         // Show it even if the filters would hide it now.
         if !self.passes(&change.id) {
-            self.statuses = Statuses::All;
-            self.kind = None;
-            self.query.clear();
+            self.clear_filters(Statuses::All);
         }
         self.refilter(Some(&change.id));
         Ok(())
+    }
+
+    /// Drops the kind, assignee and search filters and shows `statuses`,
+    /// so a ticket the viewer has to show isn't filtered out.
+    fn clear_filters(&mut self, statuses: Statuses) {
+        self.statuses = statuses;
+        self.kind = None;
+        self.assignee = None;
+        self.query.clear();
     }
 
     fn passes(&self, id: &str) -> bool {
@@ -731,9 +770,7 @@ impl App {
                         )?;
                         self.message = Some(format!("made {}", t.id));
                         // Show it even if the filters would hide it.
-                        self.statuses = Statuses::Open;
-                        self.kind = None;
-                        self.query.clear();
+                        self.clear_filters(Statuses::Open);
                         self.list.select(None);
                         self.load()?;
                         self.refilter(Some(&t.id));
@@ -804,6 +841,20 @@ impl App {
         match key.code {
             // Keys that change tickets are off in a read-only viewer.
             KeyCode::Char('s' | 'p' | ']' | '[' | 'u' | 'n') if !ctrl => self.writable()?,
+            _ => {}
+        }
+        match key.code {
+            // The board and who views show no selection, so the keys that
+            // act on the selected ticket are off there.
+            KeyCode::Char('s' | 'p' | ']' | '[' | 'e' | 'o' | 'z') | KeyCode::Enter
+                if !ctrl && self.arrange != Arrange::List =>
+            {
+                let back = match self.arrange {
+                    Arrange::Board => 'b',
+                    _ => 'w',
+                };
+                anyhow::bail!("{back} goes back to the list, to pick a ticket");
+            }
             _ => {}
         }
         match key.code {
@@ -1425,9 +1476,24 @@ fn latest_change(app: &App) -> Option<String> {
     Some(format!("{}: {}, {age}", e.id, e.what))
 }
 
+/// What the bar says about notes that couldn't be read, such as
+/// `can't read DCV-kqzv Title.md: stream did not contain valid UTF-8`.
+fn unreadable_line(app: &App) -> Option<String> {
+    let first = app.unreadable.first()?;
+    let name = first.path.file_name().unwrap_or_default().to_string_lossy();
+    let more = match app.unreadable.len() {
+        1 => String::new(),
+        n => format!(" (and {} more; tk doctor lists them)", n - 1),
+    };
+    Some(format!("can't read {name}: {}{more}", first.error))
+}
+
 fn draw_bar(frame: &mut Frame, app: &App, area: Rect) {
     let line = match (&app.message, &app.mode) {
         (Some(m), _) => Line::from(m.clone()).yellow(),
+        (None, Mode::Normal) if !app.unreadable.is_empty() => {
+            Line::from(unreadable_line(app).unwrap_or_default()).red()
+        }
         (None, Mode::Search) => Line::from("type to search · Enter keep · Esc clear").dark_gray(),
         (None, _) if app.access == Access::ReadOnly => {
             let mut parts = vec!["watching".to_owned()];
@@ -1442,7 +1508,14 @@ fn draw_bar(frame: &mut Frame, app: &App, area: Rect) {
                     recent::Fade::of((app.clock)().duration_since(e.at)) != Fade::Gone
                 })
             });
-            let keys = "j/k move · / search · f status · t kind · a assignee · s status · u undo · n new · b board · w who · e edit · o Obsidian · ? help · q quit";
+            let keys = match app.arrange {
+                Arrange::List => {
+                    "j/k move · / search · f status · t kind · a assignee · s status · u undo · n new · b board · w who · e edit · o Obsidian · ? help · q quit"
+                }
+                Arrange::Board | Arrange::Who => {
+                    "/ search · t kind · a assignee · u undo · n new · b board · w who · ? help · q quit"
+                }
+            };
             match fresh {
                 Some(c) => Line::from(format!("{c} · {keys}")).dark_gray(),
                 None => Line::from(keys).dark_gray(),
@@ -1486,8 +1559,8 @@ fn draw_help(frame: &mut Frame) {
         ("e Enter", "edit in $EDITOR"),
         ("o", "open in Obsidian"),
         ("r", "reload (changes show by themselves)"),
-        ("b", "board: a column per status"),
-        ("w", "who: a column per assignee, and what's ready"),
+        ("b", "board: a column per status (b again: list)"),
+        ("w", "who: by assignee, and what's ready (w: list)"),
         ("q Esc", "quit"),
     ];
     let lines: Vec<Line> = keys
@@ -1527,7 +1600,7 @@ pub fn run(folder: Folder, access: Access) -> anyhow::Result<()> {
         loop {
             terminal.draw(|f| draw(f, &mut app))?;
             if !event::poll(Duration::from_millis(500))? {
-                app.reload_if_changed()?;
+                app.tick();
                 continue;
             }
             let Event::Key(key) = event::read()? else {
@@ -1541,10 +1614,9 @@ pub fn run(folder: Folder, access: Access) -> anyhow::Result<()> {
                     let status = edit(&path);
                     terminal = ratatui::init();
                     terminal.clear()?;
-                    if let Err(e) = status {
+                    if let Err(e) = status.and_then(|()| app.reload()) {
                         app.message = Some(format!("{e:#}"));
                     }
-                    app.reload()?;
                 }
                 Action::Obsidian(path) => {
                     if let Err(e) = open_in_obsidian(&path) {
@@ -1926,6 +1998,114 @@ mod tests {
         assert_eq!(t.id, "DCV-zzzz");
         assert_eq!(t.kind.as_deref(), Some("feature"));
         assert_eq!(action, Action::Edit(t.path));
+    }
+
+    /// The fixture with one more ticket, claimed by agent-a.
+    fn with_claim() -> (tempfile::TempDir, App) {
+        let (dir, _) = app();
+        fs::write(
+            dir.path().join("DCV-nnnn Claimed.md"),
+            "---\nid: DCV-nnnn\nstatus: doing\nkind: bug\nassignee: agent-a\n---\n",
+        )
+        .unwrap();
+        let app = App::new(Folder::open(dir.path()).unwrap()).unwrap();
+        (dir, app)
+    }
+
+    #[test]
+    fn n_shows_the_new_ticket_even_when_filtered_by_assignee() {
+        // Regression: the assignee filter stayed on, hiding the new ticket,
+        // so the editor opened whichever ticket was first instead.
+        let (_d, mut app) = with_claim();
+        press(&mut app, "a");
+        assert_eq!(ids(&app), ["DCV-nnnn"]);
+        let action = press(&mut app, "nDelta\n\n");
+        assert_eq!(app.assignee, None);
+        let t = app.selected().unwrap().clone();
+        assert_eq!(t.id, "DCV-zzzz");
+        assert_eq!(action, Action::Edit(t.path));
+    }
+
+    #[test]
+    fn undo_shows_the_ticket_even_when_filtered_by_assignee() {
+        // Regression: undo cleared every filter but the assignee one.
+        let (_d, mut app) = with_claim();
+        // Alpha: todo -> doing, then show only agent-a's tickets.
+        press(&mut app, "]a");
+        assert_eq!(ids(&app), ["DCV-nnnn"]);
+        press(&mut app, "u");
+        assert_eq!(app.assignee, None);
+        assert_eq!(app.selected().unwrap().id, "DCV-kkkk");
+        assert_eq!(app.selected().unwrap().status.as_deref(), Some("todo"));
+    }
+
+    #[test]
+    fn keys_that_act_on_the_selected_ticket_are_off_on_the_board_and_who() {
+        // Regression: the board and who views draw no selection, but s, ],
+        // e and the rest acted on the list's hidden selection.
+        let (_d, mut app) = app();
+        for view in ["b", "w"] {
+            press(&mut app, view);
+            for key in ["]", "[", "s", "p", "z"] {
+                assert_eq!(press(&mut app, key), Action::None);
+                assert_eq!(app.mode, Mode::Normal, "{view}{key}");
+                let m = app.message.clone().unwrap_or_default();
+                assert!(m.contains("back to the list"), "{view}{key}: {m}");
+            }
+            assert_eq!(press(&mut app, "e"), Action::None);
+            assert_eq!(press(&mut app, "o"), Action::None);
+            assert_eq!(press(&mut app, "\n"), Action::None);
+            assert_eq!(app.selected().unwrap().status.as_deref(), Some("todo"));
+            let s = screen(&mut app);
+            assert!(!s.contains("s status"), "{s}");
+            press(&mut app, view);
+        }
+        // In the list they act again.
+        press(&mut app, "]");
+        assert_eq!(app.selected().unwrap().status.as_deref(), Some("doing"));
+        assert!(matches!(press(&mut app, "e"), Action::Edit(_)));
+    }
+
+    #[test]
+    fn a_note_that_cant_be_read_is_left_out_and_named_in_the_bar() {
+        // Regression: one note that wasn't UTF-8 failed the whole read, and
+        // `tk ui --watch` exited.
+        let (dir, mut app, _) = watched(Access::ReadOnly);
+        fs::write(dir.path().join("DCV-pppp Broken.md"), b"---\nid: \xff\n").unwrap();
+        assert!(app.reload_if_changed().unwrap());
+        assert_eq!(app.tickets.len(), 3);
+        let s = screen(&mut app);
+        assert!(s.contains("can't read DCV-pppp Broken.md"), "{s}");
+        // A viewer opened on the folder starts too.
+        let mut fresh = App::new(Folder::open(dir.path()).unwrap()).unwrap();
+        assert_eq!(fresh.tickets.len(), 3);
+        assert!(screen(&mut fresh).contains("can't read"));
+        // Once it's fixed, the bar is back to normal.
+        fs::write(
+            dir.path().join("DCV-pppp Broken.md"),
+            "---\nid: DCV-pppp\nstatus: todo\n---\n",
+        )
+        .unwrap();
+        app.reload().unwrap();
+        assert_eq!(app.tickets.len(), 4);
+        assert!(!screen(&mut app).contains("can't read"));
+    }
+
+    #[test]
+    fn a_folder_that_cant_be_read_goes_to_the_bar_until_it_can() {
+        // Regression: a reload that failed on an idle tick left its error
+        // in the bar after the folder could be read again, hiding the
+        // watching line until a key was pressed.
+        let (dir, mut app, _) = watched(Access::ReadOnly);
+        let away = dir.path().with_extension("away");
+        fs::rename(dir.path(), &away).unwrap();
+        app.tick();
+        assert!(app.message.is_some());
+        assert_eq!(app.tickets.len(), 3);
+        fs::rename(&away, dir.path()).unwrap();
+        app.tick();
+        assert_eq!(app.message, None);
+        assert!(screen(&mut app).contains("watching"));
     }
 
     #[test]

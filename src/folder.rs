@@ -94,6 +94,25 @@ pub struct Stray {
     pub path: PathBuf,
 }
 
+/// A markdown note in the folder that couldn't be read, such as one that
+/// isn't UTF-8. It's left out of every list rather than failing the read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unreadable {
+    pub path: PathBuf,
+    /// Why it couldn't be read.
+    pub error: String,
+}
+
+/// What reading the folder found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scan {
+    pub tickets: Vec<Ticket>,
+    /// Notes with no id.
+    pub strays: Vec<Stray>,
+    /// Notes that couldn't be read.
+    pub unreadable: Vec<Unreadable>,
+}
+
 pub struct Folder {
     pub dir: PathBuf,
     pub config: Config,
@@ -150,6 +169,11 @@ pub enum Problem {
     /// A note in the folder has no id.
     NoId {
         path: PathBuf,
+    },
+    /// A note in the folder can't be read, so it's left out of every list.
+    Unreadable {
+        path: PathBuf,
+        error: String,
     },
     UnknownStatus {
         path: PathBuf,
@@ -209,6 +233,9 @@ impl std::fmt::Display for Problem {
                 paths.iter().map(name).collect::<Vec<_>>().join(" and ")
             ),
             Problem::NoId { path } => write!(f, "{}: no id", name(path)),
+            Problem::Unreadable { path, error } => {
+                write!(f, "{}: can't be read ({error})", name(path))
+            }
             Problem::UnknownStatus { path, status } => {
                 write!(f, "{}: status {status:?} isn't in the config", name(path))
             }
@@ -304,28 +331,45 @@ impl Folder {
         Ok(out)
     }
 
-    /// Every ticket, and every note that has no id.
-    pub fn scan(&self) -> anyhow::Result<(Vec<Ticket>, Vec<Stray>)> {
-        let mut tickets = Vec::new();
-        let mut strays = Vec::new();
+    /// Every ticket, every note that has no id, and every note that can't be
+    /// read. One bad note (renamed away mid-read, mid-sync, not UTF-8)
+    /// doesn't fail the rest: a note that's gone is left out, and one that
+    /// can't be read is reported.
+    pub fn scan(&self) -> anyhow::Result<Scan> {
+        let mut scan = Scan::default();
         for path in self.notes()? {
-            let text = fs::read_to_string(&path)
-                .with_context(|| format!("can't read {}", path.display()))?;
+            let text = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => {
+                    scan.unreadable.push(Unreadable {
+                        path,
+                        error: e.to_string(),
+                    });
+                    continue;
+                }
+            };
             match read_ticket(&path, &text) {
-                Some(t) => tickets.push(t),
-                None => strays.push(Stray { path }),
+                Some(t) => scan.tickets.push(t),
+                None => scan.strays.push(Stray { path }),
             }
         }
-        Ok((tickets, strays))
+        Ok(scan)
     }
 
     /// Tickets in list order: by status as the config orders them, then by
     /// priority, most important first, then oldest first.
     pub fn list(&self, scope: Scope) -> anyhow::Result<Vec<Ticket>> {
-        let (mut tickets, _) = self.scan()?;
+        let mut tickets = self.scan()?.tickets;
         if scope == Scope::Open {
             tickets.retain(|t| !self.config.is_closed(t.status.as_deref()));
         }
+        self.sort(&mut tickets);
+        Ok(tickets)
+    }
+
+    /// Puts tickets in list order, as `list` gives them.
+    pub fn sort(&self, tickets: &mut [Ticket]) {
         tickets.sort_by(|a, b| {
             let key = |t: &Ticket| {
                 (
@@ -338,7 +382,6 @@ impl Folder {
                 .cmp(&key(b))
                 .then_with(|| id::natural(&a.id).cmp(&id::natural(&b.id)))
         });
-        Ok(tickets)
     }
 
     /// The ticket a reference names: its full id, or the part after the
@@ -347,7 +390,7 @@ impl Folder {
     /// the ticket is open. A whole name wins over a prefix. Numbered names
     /// match only whole.
     pub fn find(&self, reference: &str) -> anyhow::Result<Ticket> {
-        let (tickets, _) = self.scan()?;
+        let tickets = self.scan()?.tickets;
         let want = id::suffix(&self.config.prefix, reference).to_ascii_lowercase();
         let how = |t: &Ticket| {
             id::matches(
@@ -475,12 +518,21 @@ impl Folder {
 
     /// The ids in use, lowercased, and the names of every note.
     fn taken(&self) -> anyhow::Result<Vec<String>> {
-        let (tickets, strays) = self.scan()?;
+        let Scan {
+            tickets,
+            strays,
+            unreadable,
+        } = self.scan()?;
         let mut taken: Vec<String> = tickets.iter().map(|t| t.id.to_ascii_lowercase()).collect();
         // A stray named like a ticket holds that name too, so adopting it
-        // later can keep it.
-        for stray in strays {
-            if let Some(stem) = stray.path.file_stem().and_then(|s| s.to_str())
+        // later can keep it, as does a note that can't be read, which may
+        // well be a ticket.
+        let paths = strays
+            .into_iter()
+            .map(|s| s.path)
+            .chain(unreadable.into_iter().map(|u| u.path));
+        for path in paths {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 && let Some(word) = stem.split(' ').next()
             {
                 taken.push(word.to_ascii_lowercase());
@@ -601,7 +653,7 @@ impl Folder {
             return Ok(String::new());
         }
         let parent = self.find(value)?;
-        let (tickets, _) = self.scan()?;
+        let tickets = self.scan()?.tickets;
         let mut up = Some(parent.id.clone());
         let mut steps = 0;
         while let Some(id) = up {
@@ -644,7 +696,11 @@ impl Folder {
 
     /// Everything wrong in the folder, judging claims as stale at `now`.
     pub fn problems_at(&self, now: jiff::Timestamp) -> anyhow::Result<Vec<Problem>> {
-        let (tickets, strays) = self.scan()?;
+        let Scan {
+            tickets,
+            strays,
+            unreadable,
+        } = self.scan()?;
         let mut problems = Vec::new();
         let mut by_id: Vec<(String, Vec<PathBuf>)> = Vec::new();
         for t in &tickets {
@@ -665,6 +721,12 @@ impl Folder {
         }
         for stray in strays {
             problems.push(Problem::NoId { path: stray.path });
+        }
+        for u in unreadable {
+            problems.push(Problem::Unreadable {
+                path: u.path,
+                error: u.error,
+            });
         }
         for t in &tickets {
             match &t.status {
@@ -760,7 +822,7 @@ impl Folder {
         }
         problems.sort_by_key(|p| match p {
             Problem::Duplicate { .. } => 0,
-            Problem::NoId { .. } => 1,
+            Problem::NoId { .. } | Problem::Unreadable { .. } => 1,
             _ => 2,
         });
         Ok(problems)
@@ -772,8 +834,19 @@ impl Folder {
     pub fn fix(&self, draw: Draw) -> anyhow::Result<Vec<Renamed>> {
         let _lock = Lock::take(&self.dir)?;
         let mut renamed = Vec::new();
-        let (tickets, strays) = self.scan()?;
+        let Scan {
+            tickets,
+            strays,
+            unreadable,
+        } = self.scan()?;
         let mut taken: Vec<String> = tickets.iter().map(|t| t.id.to_ascii_lowercase()).collect();
+        // A note that can't be read may well be a ticket, so its name stays
+        // taken, as `taken` keeps it for new tickets.
+        for u in &unreadable {
+            if let Some(word) = stem(&u.path).split(' ').next() {
+                taken.push(word.to_ascii_lowercase());
+            }
+        }
 
         // Duplicates: the oldest keeps the id, by created, then by when the
         // file was last changed, then by name, so every machine agrees.
@@ -890,7 +963,11 @@ impl Folder {
             }
             fs::rename(path, &to)?;
             for other in self.notes()? {
-                let text = fs::read_to_string(&other)?;
+                // A note that can't be read (gone, not UTF-8) has no links
+                // tk could rewrite, and mustn't stop the rename half done.
+                let Ok(text) = fs::read_to_string(&other) else {
+                    continue;
+                };
                 let new = note::rewrite_links(&text, &old_stem, &new_stem);
                 if new != text {
                     replace_note(&other, &new)?;
@@ -990,7 +1067,7 @@ impl Folder {
         if ticket.id.eq_ignore_ascii_case(&blocker.id) {
             bail!("{} can't block itself", ticket.id);
         }
-        let (tickets, _) = self.scan()?;
+        let tickets = self.scan()?.tickets;
         // Walk what the blocker waits on; reaching the ticket is a circle.
         let mut todo = vec![blocker.id.clone()];
         let mut seen: Vec<String> = Vec::new();
@@ -1095,7 +1172,7 @@ impl Folder {
             _ => None,
         };
         if blockers == Blockers::Refuse {
-            let (tickets, _) = self.scan()?;
+            let tickets = self.scan()?.tickets;
             let open = self.open_blockers(&ticket, &tickets);
             if !open.is_empty() {
                 bail!(
@@ -2038,6 +2115,42 @@ mod tests {
     }
 
     #[test]
+    fn a_note_that_cant_be_read_is_skipped_and_doctor_reports_it() {
+        // Regression: one unreadable note (here not UTF-8) failed every
+        // command that read the folder.
+        let (d, folder) = folder();
+        let t = folder
+            .create(&new("Fine", "bug"), &mut draws(&["kqzv"]))
+            .unwrap();
+        let bad = d.path().join("DCV-abcd Broken.md");
+        fs::write(&bad, b"---\nid: DCV-abcd\ntitle: \xff\n---\n").unwrap();
+        let scan = folder.scan().unwrap();
+        assert_eq!(scan.tickets, std::slice::from_ref(&t));
+        assert_eq!(scan.unreadable.len(), 1);
+        assert_eq!(scan.unreadable[0].path, bad);
+        assert_eq!(folder.list(Scope::All).unwrap(), std::slice::from_ref(&t));
+        assert_eq!(folder.find("kqzv").unwrap(), t);
+        let problems = folder.problems().unwrap();
+        assert!(
+            problems
+                .iter()
+                .any(|p| matches!(p, Problem::Unreadable { path, .. } if *path == bad)),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p
+                .to_string()
+                .starts_with("DCV-abcd Broken.md: can't be read")),
+            "{problems:?}"
+        );
+        // Its name stays taken, as it may well be a ticket.
+        let next = folder
+            .create(&new("Next", "bug"), &mut draws(&["abcd", "wxyz"]))
+            .unwrap();
+        assert_eq!(next.id, "DCV-wxyz");
+    }
+
+    #[test]
     fn doctor_finds_what_is_wrong() {
         let (_d, folder) = folder();
         let d = &folder.dir;
@@ -2096,6 +2209,33 @@ mod tests {
             "{linker}"
         );
         assert!(folder.problems().unwrap().is_empty());
+    }
+
+    #[test]
+    fn doctor_fix_keeps_the_name_of_a_note_that_cant_be_read() {
+        // Regression: fix drew new names for duplicates without counting an
+        // unreadable note's name as taken, so a duplicate could take it, and
+        // rewriting links failed on the unreadable note after the rename.
+        let (_d, folder) = folder();
+        let d = &folder.dir;
+        fs::write(
+            d.join("DCV-42 Older.md"),
+            "---\nid: DCV-42\nstatus: todo\ncreated: 2026-12-01T00:00:00Z\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            d.join("DCV-42 Newer.md"),
+            "---\nid: DCV-42\nstatus: todo\ncreated: 2026-12-02T00:00:00Z\n---\n",
+        )
+        .unwrap();
+        fs::write(d.join("DCV-abcd Broken.md"), b"---\nid: \xff\n---\n").unwrap();
+        let renamed = folder.fix(&mut draws(&["abcd", "kqzv"])).unwrap();
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].to.file_name().unwrap(), "DCV-kqzv Newer.md");
+        assert_eq!(
+            fs::read(d.join("DCV-abcd Broken.md")).unwrap(),
+            b"---\nid: \xff\n---\n"
+        );
     }
 
     #[test]
