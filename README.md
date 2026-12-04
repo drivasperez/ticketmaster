@@ -175,6 +175,18 @@ caught mid-sync or that isn't UTF-8, is left out and named in the bar rather
 than stopping the viewer, and every command skips it the same way while
 `tk doctor` reports it.
 
+`tk ui` lays itself out for the pane's shape each time it draws. A wide
+pane puts the list beside the ticket, sized to its rows. A tall one, with
+more rows than half its columns (cells are about twice as tall as they are
+wide), puts the list above, with the rows it needs up to two fifths of the
+height, and the ticket below at full width. Near square the layout stays as
+it was, so a resize doesn't flip it back and forth. A narrow list drops the
+priority and then shows the status as a coloured dot before it cuts titles.
+The key bar wraps onto a second line in a tall enough pane and otherwise
+keeps the most used keys and `? help`. The board and who views put their
+columns in rows when the pane is too narrow for them side by side, and a
+column with more tickets than room says how many more.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

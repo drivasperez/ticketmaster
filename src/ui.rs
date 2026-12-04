@@ -39,6 +39,31 @@ pub enum Arrange {
     Who,
 }
 
+/// Where the list sits against the selected ticket, chosen from the pane's
+/// shape on every draw (`split`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Split {
+    /// The list on the left, the ticket on the right: a wide pane.
+    Beside,
+    /// The list above the ticket, both full width: a tall pane.
+    Stacked,
+}
+
+/// How a list row shows its status: the word, or a dot in its colour when
+/// the pane is too narrow for the word and the title both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusColumn {
+    Word,
+    Dot,
+}
+
+/// Whether the list shows each ticket's priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PriorityColumn {
+    Shown,
+    Hidden,
+}
+
 /// How many closed tickets the board's last column shows.
 const RECENTLY_CLOSED: usize = 10;
 
@@ -133,6 +158,9 @@ pub struct App {
     /// The bar's message for a reload on an idle tick that failed, so it
     /// leaves the bar once a read works again.
     reload_error: Option<String>,
+    /// The split the last draw used, so a resize near the boundary doesn't
+    /// flip it back and forth.
+    split: Option<Split>,
 }
 
 /// A status change made in the viewer.
@@ -178,6 +206,7 @@ impl App {
             events: vec![],
             unreadable: vec![],
             reload_error: None,
+            split: None,
         };
         app.reload()?;
         // The first read finds every ticket; none of them is a change.
@@ -1007,41 +1036,203 @@ fn status_style(app: &App, status: Option<&str>) -> Style {
     }
 }
 
-pub fn draw(frame: &mut Frame, app: &mut App) {
-    let [main, bar] =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
-    match app.arrange {
-        Arrange::List => draw_split(frame, app, main),
-        Arrange::Board => draw_columns(frame, app, main, &app.board(), "board"),
-        Arrange::Who => draw_columns(frame, app, main, &app.by_assignee(), "who"),
+/// How far the pane's shape has to pass the square (in cells about twice as
+/// tall as wide) before the split changes, as a fraction of the width.
+const HYSTERESIS: u16 = 10;
+
+/// The split for a pane of `area`'s shape. Cells are about twice as tall as
+/// they are wide, so a pane is tall when `height * 2` passes `width`. Within
+/// a tenth of the width either side of square, the `previous` split stays,
+/// so a resize near the boundary doesn't flip it back and forth.
+pub fn split(area: Rect, previous: Option<Split>) -> Split {
+    let tall = u32::from(area.height) * 2;
+    let wide = u32::from(area.width);
+    let margin = wide / u32::from(HYSTERESIS);
+    if tall > wide + margin {
+        Split::Stacked
+    } else if tall + margin < wide {
+        Split::Beside
+    } else {
+        previous.unwrap_or(if tall > wide {
+            Split::Stacked
+        } else {
+            Split::Beside
+        })
     }
-    draw_bar(frame, app, bar);
+}
+
+/// The fewest columns the ticket keeps beside the list.
+const DETAIL_MIN: u16 = 40;
+
+/// How wide the list is beside the ticket: what its longest row `needs`,
+/// at most three fifths of `width` and less than it would leave the ticket
+/// `DETAIL_MIN` columns, but never under a third.
+fn list_width(width: u16, needs: u16) -> u16 {
+    let most = (width * 3 / 5)
+        .min(width.saturating_sub(DETAIL_MIN))
+        .max(width / 3);
+    needs.clamp(width / 4, most.max(width / 4))
+}
+
+/// The fewest rows the list keeps above the ticket.
+const LIST_MIN_ROWS: u16 = 5;
+
+/// How tall the list is above the ticket: a row for each of `rows`
+/// tickets and two for its title and rule, at most two fifths of `height`,
+/// but never under `LIST_MIN_ROWS`.
+fn list_height(height: u16, rows: usize) -> u16 {
+    let needs = u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(2);
+    let most = (height * 2 / 5).max(LIST_MIN_ROWS);
+    needs.clamp(LIST_MIN_ROWS, most).min(height)
+}
+
+/// How wide each part of a list row is, at its widest over the rows shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct RowWidths {
+    /// The bare name.
+    name: usize,
+    /// The status word.
+    status: usize,
+    /// The priority, or 0 in a folder without priorities.
+    priority: usize,
+    /// The tree marks, title, change mark and assignee together.
+    rest: usize,
+}
+
+/// A title gets at least this much room before the list gives up columns
+/// for it (or all it needs, if less).
+const TITLE_WANT: usize = 40;
+
+impl RowWidths {
+    /// The width of a row's columns before the title, with their spaces.
+    fn lead(&self, status: StatusColumn, priority: PriorityColumn) -> usize {
+        let status = match status {
+            StatusColumn::Word => self.status + 1,
+            StatusColumn::Dot => 2,
+        };
+        let priority = match priority {
+            PriorityColumn::Shown if self.priority > 0 => self.priority + 1,
+            _ => 0,
+        };
+        self.name + 1 + status + priority
+    }
+
+    /// The width the longest row needs with every column.
+    fn whole(&self) -> usize {
+        self.lead(StatusColumn::Word, PriorityColumn::Shown) + self.rest
+    }
+
+    /// The columns a list `width` wide shows: all of them while the titles
+    /// get the room they want, else the priority goes, then the status
+    /// shrinks to a dot of its colour. The name always stays.
+    fn columns(&self, width: usize) -> (StatusColumn, PriorityColumn) {
+        let want = self.rest.min(TITLE_WANT);
+        let options = [
+            (StatusColumn::Word, PriorityColumn::Shown),
+            (StatusColumn::Word, PriorityColumn::Hidden),
+            (StatusColumn::Dot, PriorityColumn::Hidden),
+        ];
+        options
+            .into_iter()
+            .find(|&(s, p)| width.saturating_sub(self.lead(s, p)) >= want)
+            .unwrap_or((StatusColumn::Dot, PriorityColumn::Hidden))
+    }
+}
+
+/// The narrowest a board column gets before the board puts its columns in
+/// more than one row: wider in a tall pane, which has rows to spare.
+fn column_min(split: Split) -> usize {
+    match split {
+        Split::Beside => 20,
+        Split::Stacked => 32,
+    }
+}
+
+/// How many of the board's `n` columns go in each row across `width`: all
+/// of them if each gets `column_min`, else as few rows as fit, evened out
+/// so the last row isn't left with one.
+fn per_row(n: usize, width: u16, split: Split) -> usize {
+    let n = n.max(1);
+    let fit = (usize::from(width) / column_min(split)).max(1);
+    if fit >= n {
+        return n;
+    }
+    n.div_ceil(n.div_ceil(fit))
+}
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    let split = split(area, app.split);
+    app.split = Some(split);
+    // A pane with rows to spare wraps the bar onto a second line.
+    let most = if area.height >= 24 { 2 } else { 1 };
+    let (bar, style) = bar(app, usize::from(area.width), most);
+    let [main, bar_area] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(bar.len() as u16)]).areas(area);
+    match app.arrange {
+        Arrange::List => draw_split(frame, app, main, split),
+        Arrange::Board => draw_columns(frame, app, main, split, &app.board(), "board"),
+        Arrange::Who => draw_columns(frame, app, main, split, &app.by_assignee(), "who"),
+    }
+    let lines: Vec<Line> = bar
+        .into_iter()
+        .map(|l| Line::from(l).style(style))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), bar_area);
     draw_popup(frame, app);
 }
 
-/// The list beside the selected ticket.
-fn draw_split(frame: &mut Frame, app: &mut App, main: Rect) {
-    // The list takes what its longest row needs, between 40% and 60%.
-    let longest = app
-        .shown
-        .iter()
-        .enumerate()
-        .map(|(row, &i)| {
-            let t = &app.tickets[i];
-            let tree = 2 * app.depth[row] + if app.kids[row] > 0 { 3 } else { 0 };
-            app.shorts.bare(&t.id).len()
-                + t.status.as_deref().unwrap_or("-").len()
+/// How wide each part of the shown rows is.
+fn row_widths(app: &App) -> RowWidths {
+    let mut w = RowWidths::default();
+    let priorities = !app.folder.config.priorities.is_empty();
+    for (row, &i) in app.shown.iter().enumerate() {
+        let t = &app.tickets[i];
+        w.name = w.name.max(app.shorts.bare(&t.id).chars().count());
+        w.status = w
+            .status
+            .max(t.status.as_deref().unwrap_or("-").chars().count());
+        if priorities {
+            w.priority = w
+                .priority
+                .max(t.priority.as_deref().unwrap_or("-").chars().count());
+        }
+        w.rest = w.rest.max(
+            tree_marks(app, row).chars().count()
                 + t.title.chars().count()
-                + 3
-                + tree
-        })
-        .max()
-        .unwrap_or(0) as u16;
-    let list_w = longest.clamp(main.width * 2 / 5, main.width * 3 / 5);
-    let [left, right] =
-        Layout::horizontal([Constraint::Length(list_w), Constraint::Min(1)]).areas(main);
-    draw_list(frame, app, left);
-    draw_detail(frame, app, right);
+                + mark_span(app, &t.id).content.chars().count()
+                + t.assignee.as_deref().map_or(0, |a| a.chars().count() + 2),
+        );
+    }
+    w
+}
+
+/// The list and the selected ticket, beside or above each other.
+fn draw_split(frame: &mut Frame, app: &mut App, main: Rect, split: Split) {
+    let widths = row_widths(app);
+    match split {
+        Split::Beside => {
+            // The list's rule takes a column, and its title wants room too.
+            let needs = widths.whole().max(list_title(app).chars().count()) + 1;
+            let needs = u16::try_from(needs).unwrap_or(u16::MAX);
+            let [left, right] = Layout::horizontal([
+                Constraint::Length(list_width(main.width, needs)),
+                Constraint::Min(1),
+            ])
+            .areas(main);
+            draw_list(frame, app, left, &widths, Borders::RIGHT);
+            draw_detail(frame, app, right);
+        }
+        Split::Stacked => {
+            let [top, bottom] = Layout::vertical([
+                Constraint::Length(list_height(main.height, app.shown.len())),
+                Constraint::Min(1),
+            ])
+            .areas(main);
+            draw_list(frame, app, top, &widths, Borders::BOTTOM);
+            draw_detail(frame, app, bottom);
+        }
+    }
 }
 
 /// Whatever the mode pops up over the rest.
@@ -1130,32 +1321,27 @@ fn draw_popup(frame: &mut Frame, app: &App) {
     }
 }
 
-fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
-    let id_w = app
-        .shown
-        .iter()
-        .map(|&i| app.shorts.bare(&app.tickets[i].id).len())
-        .max()
-        .unwrap_or(0);
-    let status_w = app
-        .shown
-        .iter()
-        .map(|&i| app.tickets[i].status.as_deref().unwrap_or("-").len())
-        .max()
-        .unwrap_or(0);
-    // A folder with priorities shows them after the status.
-    let priority_w = if app.folder.config.priorities.is_empty() {
-        0
-    } else {
-        app.shown
-            .iter()
-            .map(|&i| app.tickets[i].priority.as_deref().unwrap_or("-").len() + 1)
-            .max()
-            .unwrap_or(0)
-    };
-    // Room for the title: the width less the name, status, priority,
-    // spaces and border.
-    let room = (area.width as usize).saturating_sub(id_w + status_w + priority_w + 3);
+/// A row's tree marks: children are indented under their parent, and a
+/// parent shows whether its children are folded away.
+fn tree_marks(app: &App, row: usize) -> String {
+    let t = &app.tickets[app.shown[row]];
+    let mut tree = "  ".repeat(app.depth[row]);
+    if app.kids[row] > 0 {
+        if app.folded.contains(&t.id) {
+            tree.push_str(&format!("▸{} ", app.kids[row]));
+        } else {
+            tree.push_str("▾ ");
+        }
+    }
+    tree
+}
+
+fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, widths: &RowWidths, rule: Borders) {
+    let block = Block::new().borders(rule);
+    // The rule beside the list takes a column; one below it takes none.
+    let inner = block.inner(area).width as usize;
+    let (status_col, priority_col) = widths.columns(inner);
+    let room = inner.saturating_sub(widths.lead(status_col, priority_col));
     let items: Vec<ListItem> = app
         .shown
         .iter()
@@ -1163,16 +1349,7 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
         .map(|(row, &i)| {
             let t = &app.tickets[i];
             let status = t.status.as_deref();
-            // Children are indented under their parent; a parent shows
-            // whether its children are folded away.
-            let mut tree = "  ".repeat(app.depth[row]);
-            if app.kids[row] > 0 {
-                if app.folded.contains(&t.id) {
-                    tree.push_str(&format!("▸{} ", app.kids[row]));
-                } else {
-                    tree.push_str("▾ ");
-                }
-            }
+            let tree = tree_marks(app, row);
             // The assignee follows the title; a blocked ticket is dimmed.
             let who = t
                 .assignee
@@ -1186,23 +1363,28 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
             );
             let mut spans = name_spans(&app.shorts, &t.id);
             spans.push(Span::raw(
-                " ".repeat(id_w - app.shorts.bare(&t.id).len() + 1),
+                " ".repeat(widths.name - app.shorts.bare(&t.id).chars().count() + 1),
             ));
-            spans.extend([
-                Span::styled(
-                    format!("{:status_w$} ", status.unwrap_or("-")),
-                    status_style(app, status),
-                ),
-                Span::raw(if priority_w == 0 {
-                    String::new()
-                } else {
-                    format!(
+            spans.push(Span::styled(
+                match status_col {
+                    StatusColumn::Word => {
+                        format!("{:w$} ", status.unwrap_or("-"), w = widths.status)
+                    }
+                    StatusColumn::Dot => "• ".to_owned(),
+                },
+                status_style(app, status),
+            ));
+            if priority_col == PriorityColumn::Shown && widths.priority > 0 {
+                spans.push(
+                    Span::raw(format!(
                         "{:w$} ",
                         t.priority.as_deref().unwrap_or("-"),
-                        w = priority_w - 1
-                    )
-                })
-                .dark_gray(),
+                        w = widths.priority
+                    ))
+                    .dark_gray(),
+                );
+            }
+            spans.extend([
                 Span::raw(tree).dark_gray(),
                 if blocked {
                     Span::raw(ellipsis(&t.title, title_room)).dark_gray()
@@ -1215,6 +1397,16 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
             ListItem::new(Line::from(spans))
         })
         .collect();
+    let title = list_title(app);
+    let list = List::new(items)
+        .block(block.title(title))
+        .highlight_style(Style::new().reversed());
+    frame.render_stateful_widget(list, area, &mut app.list);
+}
+
+/// The list's title: its filters, how many tickets it shows, and how long
+/// since the folder changed.
+fn list_title(app: &App) -> String {
     let mut filters = vec![match &app.statuses {
         Statuses::Open => "open".to_owned(),
         Statuses::All => "all".to_owned(),
@@ -1229,17 +1421,13 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
     if !app.query.is_empty() || app.mode == Mode::Search {
         filters.push(format!("/{}", app.query));
     }
-    let title = format!(
+    format!(
         " {} · {} of {}{} ",
         filters.join(" · "),
         app.shown.len(),
         app.tickets.len(),
         since(app)
-    );
-    let list = List::new(items)
-        .block(Block::new().borders(Borders::RIGHT).title(title))
-        .highlight_style(Style::new().reversed());
-    frame.render_stateful_widget(list, area, &mut app.list);
+    )
 }
 
 /// How long since anything in the folder changed, for a title, such as
@@ -1266,11 +1454,14 @@ fn mark_span(app: &App, id: &str) -> Span<'static> {
 }
 
 /// Tickets in columns, each a title and its tickets, every ticket two lines:
-/// its name, priority, assignee and mark, then its title.
+/// its name, priority, assignee and mark, then its title. Columns too many
+/// for the width wrap into rows (`per_row`), and a column with more tickets
+/// than room ends with how many more it has.
 fn draw_columns(
     frame: &mut Frame,
     app: &App,
     area: Rect,
+    split: Split,
     columns: &[(String, Vec<usize>)],
     name: &str,
 ) {
@@ -1291,13 +1482,40 @@ fn draw_columns(
     ));
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
-    let n = columns.len().max(1) as u32;
-    let areas = Layout::horizontal((0..n).map(|_| Constraint::Ratio(1, n))).split(inner);
+    let across = per_row(columns.len(), inner.width, split);
+    // Each row of columns gets height in proportion to its longest column,
+    // two lines a ticket and one for the titles.
+    let bands = Layout::vertical(columns.chunks(across).map(|band| {
+        let longest = band.iter().map(|c| c.1.len()).max().unwrap_or(0);
+        Constraint::Fill(u16::try_from(2 * longest + 1).unwrap_or(u16::MAX))
+    }))
+    .split(inner);
+    let areas: Vec<Rect> = bands
+        .iter()
+        .flat_map(|&band| {
+            Layout::horizontal((0..across).map(|_| Constraint::Fill(1)))
+                .split(band)
+                .to_vec()
+        })
+        .collect();
     let priorities = !app.folder.config.priorities.is_empty();
     for ((title, rows), &col) in columns.iter().zip(areas.iter()) {
-        let width = col.width.saturating_sub(2) as usize;
+        let block = Block::new()
+            .borders(Borders::RIGHT)
+            .title(format!(" {title} · {} ", rows.len()))
+            .padding(ratatui::widgets::Padding::horizontal(1));
+        let room = block.inner(col);
+        let width = room.width as usize;
+        // Two lines a ticket; if they don't all fit, the last line counts
+        // the rest.
+        let fits = room.height as usize / 2;
+        let show = if rows.len() > fits {
+            fits.saturating_sub(1)
+        } else {
+            rows.len()
+        };
         let mut lines: Vec<Line> = Vec::new();
-        for &i in rows {
+        for &i in &rows[..show] {
             let t = &app.tickets[i];
             let mut first = name_spans(&app.shorts, &t.id);
             if priorities {
@@ -1323,10 +1541,9 @@ fn draw_columns(
                 title.dark_gray()
             }));
         }
-        let block = Block::new()
-            .borders(Borders::RIGHT)
-            .title(format!(" {title} · {} ", rows.len()))
-            .padding(ratatui::widgets::Padding::horizontal(1));
+        if show < rows.len() {
+            lines.push(Line::from(format!("+{} more", rows.len() - show)).dark_gray());
+        }
         frame.render_widget(Paragraph::new(lines).block(block), col);
     }
 }
@@ -1495,18 +1712,123 @@ fn unreadable_line(app: &App) -> Option<String> {
     Some(format!("can't read {name}: {}{more}", first.error))
 }
 
-fn draw_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let line = match (&app.message, &app.mode) {
-        (Some(m), _) => Line::from(m.clone()).yellow(),
-        (None, Mode::Normal) if !app.unreadable.is_empty() => {
-            Line::from(unreadable_line(app).unwrap_or_default()).red()
+/// A key in the bar and how readily it's dropped when the bar is short of
+/// room: 0 never, then the higher the sooner.
+type BarKey = (&'static str, u8);
+
+const LIST_KEYS: &[BarKey] = &[
+    ("j/k move", 1),
+    ("/ search", 1),
+    ("f status", 3),
+    ("t kind", 4),
+    ("a assignee", 4),
+    ("s status", 2),
+    ("u undo", 3),
+    ("n new", 3),
+    ("b board", 2),
+    ("w who", 2),
+    ("e edit", 2),
+    ("o Obsidian", 5),
+    ("? help", 0),
+    ("q quit", 3),
+];
+
+const COLUMN_KEYS: &[BarKey] = &[
+    ("/ search", 1),
+    ("t kind", 4),
+    ("a assignee", 4),
+    ("u undo", 3),
+    ("n new", 3),
+    ("b board", 2),
+    ("w who", 2),
+    ("? help", 0),
+    ("q quit", 3),
+];
+
+const WATCH_KEYS: &[BarKey] = &[
+    ("b board", 2),
+    ("w who", 2),
+    ("/ search", 1),
+    ("? help", 0),
+    ("q quit", 3),
+];
+
+const SEARCH_KEYS: &[BarKey] = &[("type to search", 0), ("Enter keep", 1), ("Esc clear", 1)];
+
+/// The bar as at most `most` lines `width` wide: `lead` (a message or the
+/// latest change) wrapped at its spaces, then the keys after it, each pair
+/// apart by ` · `. While that takes too many lines, the keys most readily
+/// dropped go first, the later of equals first; if it still doesn't fit,
+/// the last line ends in ….
+fn bar_lines(lead: &str, keys: &[BarKey], width: usize, most: usize) -> Vec<String> {
+    let mut kept: Vec<BarKey> = keys.to_vec();
+    loop {
+        let lines = pack(lead, &kept, width);
+        let drop = kept
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| k.1 > 0)
+            .max_by_key(|&(i, k)| (k.1, i))
+            .map(|(i, _)| i);
+        match drop {
+            Some(i) if lines.len() > most => {
+                kept.remove(i);
+            }
+            _ if lines.len() > most => {
+                let mut out = lines[..most.saturating_sub(1)].to_vec();
+                out.push(ellipsis(&lines[most.saturating_sub(1)..].join(" "), width));
+                return out;
+            }
+            _ => return lines,
         }
-        (None, Mode::Search) => Line::from("type to search · Enter keep · Esc clear").dark_gray(),
+    }
+}
+
+/// `lead`'s words and the keys, filled into lines `width` wide. A word or
+/// key wider than a line is cut.
+fn pack(lead: &str, keys: &[BarKey], width: usize) -> Vec<String> {
+    let words = lead.split(' ').filter(|w| !w.is_empty()).map(|w| (" ", w));
+    let keys = keys.iter().enumerate().map(|(i, k)| {
+        let sep = if i == 0 && lead.trim().is_empty() {
+            " "
+        } else {
+            " · "
+        };
+        (sep, k.0)
+    });
+    let mut lines: Vec<String> = Vec::new();
+    for (sep, item) in words.chain(keys) {
+        let item = ellipsis(item, width);
+        match lines.last_mut() {
+            Some(line)
+                if line.chars().count() + sep.chars().count() + item.chars().count() <= width =>
+            {
+                line.push_str(sep);
+                line.push_str(&item);
+            }
+            _ => lines.push(item),
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+/// What the bar says, in at most `most` lines `width` wide, and its style.
+fn bar(app: &App, width: usize, most: usize) -> (Vec<String>, Style) {
+    let (lead, keys, style): (String, &[BarKey], Style) = match (&app.message, &app.mode) {
+        (Some(m), _) => (m.clone(), &[], Style::new().yellow()),
+        (None, Mode::Normal) if !app.unreadable.is_empty() => (
+            unreadable_line(app).unwrap_or_default(),
+            &[],
+            Style::new().red(),
+        ),
+        (None, Mode::Search) => (String::new(), SEARCH_KEYS, Style::new().dark_gray()),
         (None, _) if app.access == Access::ReadOnly => {
             let mut parts = vec!["watching".to_owned()];
             parts.extend(latest_change(app));
-            parts.push("b board · w who · / search · ? help · q quit".into());
-            Line::from(parts.join(" · ")).dark_gray()
+            (parts.join(" · "), WATCH_KEYS, Style::new().dark_gray())
         }
         (None, _) => {
             // A change from the last few minutes comes before the keys.
@@ -1516,22 +1838,13 @@ fn draw_bar(frame: &mut Frame, app: &App, area: Rect) {
                 })
             });
             let keys = match app.arrange {
-                Arrange::List => {
-                    "j/k move · / search · f status · t kind · a assignee · s status · u undo · n new · b board · w who · e edit · o Obsidian · ? help · q quit"
-                }
-                Arrange::Board | Arrange::Who => {
-                    "/ search · t kind · a assignee · u undo · n new · b board · w who · ? help · q quit"
-                }
+                Arrange::List => LIST_KEYS,
+                Arrange::Board | Arrange::Who => COLUMN_KEYS,
             };
-            match fresh {
-                Some(c) => Line::from(format!("{c} · {keys}")).dark_gray(),
-                None => Line::from(keys).dark_gray(),
-            }
+            (fresh.unwrap_or_default(), keys, Style::new().dark_gray())
         }
     };
-    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-    let fitted = ellipsis(&text, area.width as usize);
-    frame.render_widget(Paragraph::new(Line::from(fitted).style(line.style)), area);
+    (bar_lines(&lead, keys, width, most), style)
 }
 
 /// `text` cut to `width` characters, ending in … if it was cut.
@@ -2537,5 +2850,349 @@ mod tests {
         assert!(s.contains("nnnn doing"), "{s}");
         press(&mut app, "b");
         assert_eq!(app.arrange, Arrange::Board);
+    }
+
+    fn area(width: u16, height: u16) -> Rect {
+        Rect::new(0, 0, width, height)
+    }
+
+    #[test]
+    fn a_tall_pane_stacks_and_a_wide_one_splits() {
+        for (w, h, want) in [
+            (80, 24, Split::Beside),
+            (85, 60, Split::Stacked),
+            (200, 50, Split::Beside),
+            (40, 30, Split::Stacked),
+            (100, 20, Split::Beside),
+        ] {
+            for previous in [None, Some(Split::Beside), Some(Split::Stacked)] {
+                assert_eq!(
+                    split(area(w, h), previous),
+                    want,
+                    "{w}x{h} after {previous:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn near_square_the_split_stays_as_it_was() {
+        // 100 wide: within 10 columns of 50 rows (100 half-rows) keeps it.
+        for h in [46, 50, 54] {
+            assert_eq!(
+                split(area(100, h), Some(Split::Beside)),
+                Split::Beside,
+                "{h}"
+            );
+            assert_eq!(
+                split(area(100, h), Some(Split::Stacked)),
+                Split::Stacked,
+                "{h}"
+            );
+        }
+        // With nothing before, the plain comparison decides.
+        assert_eq!(split(area(100, 50), None), Split::Beside);
+        assert_eq!(split(area(100, 51), None), Split::Stacked);
+        // Past the margin it changes whatever it was.
+        assert_eq!(split(area(100, 56), Some(Split::Beside)), Split::Stacked);
+        assert_eq!(split(area(100, 44), Some(Split::Stacked)), Split::Beside);
+    }
+
+    #[test]
+    fn the_list_beside_takes_what_it_needs_within_bounds() {
+        // Short rows: as little as a quarter.
+        assert_eq!(list_width(200, 30), 50);
+        assert_eq!(list_width(200, 70), 70);
+        // Long rows: at most three fifths.
+        assert_eq!(list_width(200, 500), 120);
+        // In 80 columns the ticket keeps 40.
+        assert_eq!(list_width(80, 70), 40);
+        // In a narrow pane, a third still goes to the list.
+        assert_eq!(list_width(50, 70), 16);
+    }
+
+    #[test]
+    fn the_list_above_takes_its_rows_within_bounds() {
+        // Three tickets and the title and rule.
+        assert_eq!(list_height(60, 3), 5);
+        assert_eq!(list_height(60, 14), 16);
+        // At most two fifths.
+        assert_eq!(list_height(60, 50), 24);
+        // Never under five rows, unless the pane is smaller.
+        assert_eq!(list_height(10, 0), 5);
+        assert_eq!(list_height(3, 10), 3);
+    }
+
+    #[test]
+    fn a_narrow_list_drops_the_priority_then_shrinks_the_status() {
+        let w = RowWidths {
+            name: 4,
+            status: 5,
+            priority: 2,
+            rest: 40,
+        };
+        // name 4+1, status 5+1, priority 2+1: 14 before the title.
+        assert_eq!(w.whole(), 54);
+        assert_eq!(w.columns(54), (StatusColumn::Word, PriorityColumn::Shown));
+        assert_eq!(w.columns(51), (StatusColumn::Word, PriorityColumn::Hidden));
+        assert_eq!(w.columns(50), (StatusColumn::Dot, PriorityColumn::Hidden));
+        assert_eq!(w.columns(10), (StatusColumn::Dot, PriorityColumn::Hidden));
+        // Short titles keep every column even in a narrow list.
+        let short = RowWidths { rest: 10, ..w };
+        assert_eq!(
+            short.columns(24),
+            (StatusColumn::Word, PriorityColumn::Shown)
+        );
+    }
+
+    #[test]
+    fn the_bar_wraps_then_drops_the_least_used_keys() {
+        let keys: &[BarKey] = &[
+            ("j/k move", 1),
+            ("o Obsidian", 5),
+            ("? help", 0),
+            ("q quit", 3),
+        ];
+        // Room for all on one line.
+        assert_eq!(
+            bar_lines("", keys, 80, 1),
+            ["j/k move · o Obsidian · ? help · q quit"]
+        );
+        // Wrapped onto two.
+        assert_eq!(
+            bar_lines("", keys, 25, 2),
+            ["j/k move · o Obsidian", "? help · q quit"]
+        );
+        // One line: Obsidian goes first, then quit, and help stays.
+        assert_eq!(bar_lines("", keys, 30, 1), ["j/k move · ? help · q quit"]);
+        assert_eq!(bar_lines("", keys, 20, 1), ["j/k move · ? help"]);
+        // A lead wraps at its spaces before the keys.
+        assert_eq!(
+            bar_lines("kkkk: todo → doing, 20s ago", keys, 22, 2),
+            ["kkkk: todo → doing,", "20s ago · ? help"]
+        );
+        // What can't fit even so ends in ….
+        assert_eq!(bar_lines("a long message here", &[], 10, 1), ["a long me…"]);
+        for width in 1..60 {
+            for most in 1..3 {
+                let lines = bar_lines("watching · kkkk: new", LIST_KEYS, width, most);
+                assert!(lines.len() <= most, "{width} {most} {lines:?}");
+                assert!(
+                    lines.iter().all(|l| l.chars().count() <= width),
+                    "{width} {most} {lines:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn board_columns_wrap_into_rows_when_narrow() {
+        assert_eq!(per_row(4, 200, Split::Beside), 4);
+        assert_eq!(per_row(4, 80, Split::Beside), 4);
+        // A tall pane wants wider columns: two rows of two, not 3 and 1.
+        assert_eq!(per_row(4, 85, Split::Stacked), 2);
+        assert_eq!(per_row(5, 85, Split::Stacked), 2);
+        assert_eq!(per_row(4, 40, Split::Stacked), 1);
+        assert_eq!(per_row(0, 40, Split::Stacked), 1);
+    }
+
+    /// The fixture with tickets whose titles are long and names mixed,
+    /// numbered and lettered.
+    fn crowded() -> (tempfile::TempDir, App) {
+        let (dir, _) = app();
+        let note = |name: &str, status: &str, title: &str| {
+            fs::write(
+                dir.path().join(format!("{name} {title}.md")),
+                // The lettered one is oldest, so it's near the top.
+                format!(
+                    "---\nid: {name}\nstatus: {status}\nkind: bug\ncreated: {}\n---\nText.\n",
+                    if name == "DCV-szsm" {
+                        "2000-01-01T00:00:00Z"
+                    } else {
+                        "2026-12-04T00:00:00Z"
+                    }
+                ),
+            )
+            .unwrap();
+        };
+        note("DCV-36", "draft", "Edit a view in the page");
+        note(
+            "DCV-szsm",
+            "todo",
+            "Reach the review page from the pages that list changes",
+        );
+        for n in 40..52 {
+            note(&format!("DCV-{n}"), "todo", &format!("Ticket number {n}"));
+        }
+        let app = App::new(Folder::open(dir.path()).unwrap()).unwrap();
+        (dir, app)
+    }
+
+    fn screen_at(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_viewer_lays_itself_out_for_the_panes_shape() {
+        let long = "Reach the review page from the pages that list changes";
+        for (w, h, want) in [
+            (80, 24, Split::Beside),
+            (85, 60, Split::Stacked),
+            (200, 50, Split::Beside),
+            (40, 30, Split::Stacked),
+        ] {
+            let (_d, mut app) = crowded();
+            let s = screen_at(&mut app, w, h);
+            assert_eq!(app.split, Some(want), "{w}x{h}\n{s}");
+            // The bar is never cut, and always offers help.
+            let bar: Vec<&str> = s
+                .lines()
+                .rev()
+                .take_while(|l| !l.contains("Text."))
+                .collect();
+            assert!(s.contains("? help"), "{w}x{h}\n{s}");
+            assert!(
+                !bar.iter().any(|l| l.ends_with('…') && l.contains(" · ")),
+                "{w}x{h}\n{s}"
+            );
+            // The list's title is whole.
+            assert!(s.contains("open · 16 of 17"), "{w}x{h}\n{s}");
+            // Names of both sorts line up: the status starts in one column.
+            let row = |name: &str| {
+                s.lines()
+                    .find(|l| l.starts_with(&format!("{name} ")))
+                    .unwrap_or_else(|| panic!("{name} at {w}x{h}\n{s}"))
+                    .to_owned()
+            };
+            let (a, b) = (row("36"), row("szsm"));
+            for r in [&a, &b] {
+                assert_eq!(r.chars().nth(4), Some(' '), "{w}x{h}\n{s}");
+                assert_ne!(r.chars().nth(5), Some(' '), "{w}x{h}\n{s}");
+            }
+            match (w, h) {
+                // Wide or tall enough, every title is whole, with its status.
+                (85, 60) | (200, 50) => {
+                    assert!(b.contains(&format!("todo  {long}")), "{w}x{h}\n{s}");
+                }
+                // Narrower, the status shrinks to a dot before the title is cut.
+                _ => {
+                    assert!(b.starts_with("szsm • Reach the review"), "{w}x{h}\n{s}");
+                    assert!(!b.contains("todo"), "{w}x{h}\n{s}");
+                }
+            }
+            if want == Split::Stacked {
+                // The ticket runs full width under the list.
+                let rule = s.lines().position(|l| l.starts_with("────")).unwrap();
+                assert!(
+                    s.lines().nth(rule + 1).unwrap().contains("Edit a view"),
+                    "{s}"
+                );
+                assert!(!s.contains('│'), "{s}");
+            } else {
+                assert!(s.lines().nth(1).unwrap().contains('│'), "{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_list_above_shows_every_ticket_it_has_rows_for() {
+        let (_d, mut app) = crowded();
+        let s = screen_at(&mut app, 85, 60);
+        // A title, sixteen tickets and a rule, within two fifths of 58.
+        let rule = s.lines().position(|l| l.starts_with("────")).unwrap();
+        assert_eq!(rule, 17, "{s}");
+        // The key bar wraps onto two lines rather than being cut.
+        let last: Vec<&str> = s.lines().rev().take(2).collect();
+        assert!(last[1].starts_with("j/k move"), "{s}");
+        assert!(last[0].ends_with("q quit"), "{s}");
+    }
+
+    #[test]
+    fn a_resize_near_square_keeps_the_layout() {
+        let (_d, mut app) = crowded();
+        screen_at(&mut app, 100, 60);
+        assert_eq!(app.split, Some(Split::Stacked));
+        screen_at(&mut app, 100, 48);
+        assert_eq!(app.split, Some(Split::Stacked));
+        screen_at(&mut app, 100, 40);
+        assert_eq!(app.split, Some(Split::Beside));
+        screen_at(&mut app, 100, 52);
+        assert_eq!(app.split, Some(Split::Beside));
+    }
+
+    #[test]
+    fn the_board_stacks_its_columns_in_a_tall_pane_and_counts_the_rest() {
+        let (_d, mut app) = crowded();
+        press(&mut app, "b");
+        let s = screen_at(&mut app, 85, 60);
+        // Four columns in two rows of two: draft beside todo, doing below.
+        let lines: Vec<&str> = s.lines().collect();
+        let top = lines.iter().position(|l| l.contains(" draft · 1")).unwrap();
+        assert!(lines[top].contains(" todo · 14"), "{s}");
+        let below = lines.iter().position(|l| l.contains(" doing · 1")).unwrap();
+        assert!(
+            below > top && lines[below].contains("recently closed · 1"),
+            "{s}"
+        );
+        // Titles get half the width.
+        assert!(s.contains("  Reach the review page from the pages…"), "{s}");
+        // In a small pane, a column too long for it counts what's left.
+        let s = screen_at(&mut app, 40, 30);
+        assert!(s.contains("more"), "{s}");
+        let more: usize = s
+            .lines()
+            .find_map(|l| l.trim().strip_prefix('+'))
+            .and_then(|l| l.split(' ').next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        let shown = s
+            .lines()
+            .filter(|l| l.trim_start().starts_with("Ticket number"))
+            .count();
+        assert!(more > 0 && shown + more <= 14, "{s}");
+    }
+
+    #[test]
+    fn who_stacks_its_columns_in_a_narrow_pane() {
+        let (dir, _) = crowded();
+        for (n, who) in [
+            ("DCV-60", "agent-a"),
+            ("DCV-61", "agent-b"),
+            ("DCV-62", "agent-c"),
+        ] {
+            fs::write(
+                dir.path().join(format!("{n} Held.md")),
+                format!("---\nid: {n}\nstatus: doing\nkind: bug\nassignee: {who}\n---\n"),
+            )
+            .unwrap();
+        }
+        let mut app = App::new(Folder::open(dir.path()).unwrap()).unwrap();
+        press(&mut app, "w");
+        let s = screen_at(&mut app, 40, 30);
+        // One column a row: each assignee's heading starts the line.
+        for h in [
+            "@agent-a · 1",
+            "@agent-b · 1",
+            "@agent-c · 1",
+            "ready, unclaimed",
+        ] {
+            assert!(
+                s.lines().any(|l| l.starts_with(&format!(" {h}"))),
+                "{h}\n{s}"
+            );
+        }
     }
 }
