@@ -157,8 +157,34 @@ fn replace_key(text: &str, key: &str, lines: &str) -> String {
 }
 
 /// The `[[target]]` links in a note, with any `|alias` or `#heading` taken
-/// off, so each is the name of the note it points at.
+/// off, so each is the name of the note it points at. Links inside fenced
+/// code blocks and `code spans` are examples, not links, and are left out.
 pub fn links(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut fence: Option<&str> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(f) = fence {
+            if trimmed.starts_with(f) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(f) = ["```", "~~~"].into_iter().find(|f| trimmed.starts_with(f)) {
+            fence = Some(f);
+            continue;
+        }
+        // Outside code spans: the even-numbered pieces between backticks.
+        for (i, piece) in line.split('`').enumerate() {
+            if i % 2 == 0 {
+                out.extend(links_in(piece));
+            }
+        }
+    }
+    out
+}
+
+fn links_in(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(open) = rest.find("[[") {
@@ -166,7 +192,7 @@ pub fn links(text: &str) -> Vec<&str> {
         let Some(close) = rest.find("]]") else { break };
         let inner = &rest[..close];
         let target = inner.split(['|', '#']).next().unwrap_or("").trim();
-        if !target.is_empty() && !target.contains('\n') {
+        if !target.is_empty() {
             out.push(target);
         }
         rest = &rest[close + 2..];
@@ -262,6 +288,14 @@ mod tests {
             rewrite_links(text, "DCV-42 Export", "DCV-kqzv Export"),
             "See [[DCV-kqzv Export]] and [[DCV-kqzv Export|the export]], [[dcv#Tickets]]."
         );
+    }
+
+    #[test]
+    fn links_in_code_are_examples_not_links() {
+        let text = "Real [[A]].\n\n```yaml\nblocked_by: \"[[B]]\"\n```\n\nInline `[[C]]` and [[D]].\n~~~\n[[E]]\n~~~\n";
+        assert_eq!(links(text), ["A", "D"]);
+        // Front matter links are real.
+        assert_eq!(links("---\nparent: \"[[P]]\"\n---\nBody\n"), ["P"]);
     }
 
     #[test]
