@@ -54,9 +54,9 @@ priority, then age. A folder without priorities refuses them.
 
 A new ticket starts from its kind's template, `.tk/templates/<kind>.md` or
 a `[templates]` entry in `.tk.toml`, with your body where the template says
-`{body}` (or first, if it doesn't say). A kind with no template gets the
-folder's footer. Fill in the template's headings rather than repeating them
-in the body.
+`{body}` (or first, if it doesn't say), followed by the folder's footer,
+which every ticket gets. Fill in the template's headings rather than
+repeating them in the body.
 
 `tk new` prints the new ticket's name and path. Name tickets by that name
 in prose, commits and views, such as `DCV-kqzv`. Names never change, so

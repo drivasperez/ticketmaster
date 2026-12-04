@@ -36,7 +36,7 @@ pub struct Config {
     /// The priority a new ticket gets when none is given; none if unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_priority: Option<String>,
-    /// A new ticket's text by kind, used instead of the footer. `{body}`
+    /// A new ticket's text by kind, which goes before the footer. `{body}`
     /// marks where the given body goes. A file `.tk/templates/<kind>.md`
     /// beside this config wins over an entry here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

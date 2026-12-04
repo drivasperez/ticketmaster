@@ -113,7 +113,8 @@ pub struct NewTicket<'a> {
 }
 
 /// Whether a new ticket starts from its kind's template, or gets only the
-/// body and the folder's footer, as a kind with no template does.
+/// body, as a kind with no template does. The folder's footer goes in
+/// either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Template {
     Use,
@@ -435,8 +436,7 @@ impl Folder {
         let template = match template {
             Template::Use => self.template(new.kind)?,
             Template::Skip => None,
-        }
-        .or_else(|| self.config.footer.clone());
+        };
         let _lock = Lock::take(&self.dir)?;
         let taken = self.taken()?;
         let name = self.fresh_id(&taken, draw);
@@ -458,7 +458,11 @@ impl Folder {
             }
         }
         text.push_str("---\n");
-        text.push_str(&fill(template.as_deref(), new.body));
+        text.push_str(&fill(
+            template.as_deref(),
+            new.body,
+            self.config.footer.as_deref(),
+        ));
         let path = self.dir.join(format!("{name} {title}.md"));
         let mut file = OpenOptions::new()
             .write(true)
@@ -1422,8 +1426,10 @@ fn replace_note(path: &Path, text: &str) -> anyhow::Result<()> {
 
 /// A new ticket's text below its front matter: the template with `{body}`
 /// replaced by the body (only the first marker), or the body then the
-/// template when it has no marker.
-fn fill(template: Option<&str>, body: &str) -> String {
+/// template when it has no marker, and then the folder's footer. The
+/// template holds what's specific to the kind; the footer is what every
+/// ticket gets.
+fn fill(template: Option<&str>, body: &str, footer: Option<&str>) -> String {
     const MARKER: &str = "{body}";
     let body = body.trim();
     let text = match template {
@@ -1433,11 +1439,14 @@ fn fill(template: Option<&str>, body: &str) -> String {
         None => body.to_owned(),
     };
     let text = text.trim_start_matches('\n').trim_end();
-    if text.is_empty() {
-        String::new()
-    } else {
-        format!("{text}\n")
-    }
+    let footer = footer.unwrap_or("").trim_start_matches('\n').trim_end();
+    let text = match (text.is_empty(), footer.is_empty()) {
+        (true, true) => return String::new(),
+        (false, true) => text.to_owned(),
+        (true, false) => footer.to_owned(),
+        (false, false) => format!("{text}\n\n{footer}"),
+    };
+    format!("{text}\n")
 }
 
 #[cfg(test)]
@@ -1512,17 +1521,43 @@ mod tests {
     fn the_body_fills_the_first_marker_or_goes_first() {
         let t = "## Steps\n\n{body}\n\n## Expected\n\n{body}\n";
         assert_eq!(
-            fill(Some(t), "Click.\n"),
+            fill(Some(t), "Click.\n", None),
             "## Steps\n\nClick.\n\n## Expected\n\n{body}\n"
         );
-        assert_eq!(fill(Some("{body}\n\n## Related\n"), ""), "## Related\n");
         assert_eq!(
-            fill(Some("## Related\n\n- [[dcv]]"), "It breaks."),
+            fill(Some("{body}\n\n## Related\n"), "", None),
+            "## Related\n"
+        );
+        assert_eq!(
+            fill(Some("## Related\n\n- [[dcv]]"), "It breaks.", None),
             "It breaks.\n\n## Related\n\n- [[dcv]]\n"
         );
-        assert_eq!(fill(Some("## Related\n"), ""), "## Related\n");
-        assert_eq!(fill(None, " It breaks. \n"), "It breaks.\n");
-        assert_eq!(fill(None, ""), "");
+        assert_eq!(fill(Some("## Related\n"), "", None), "## Related\n");
+        assert_eq!(fill(None, " It breaks. \n", None), "It breaks.\n");
+        assert_eq!(fill(None, "", None), "");
+    }
+
+    #[test]
+    fn the_footer_comes_after_the_template_and_the_body() {
+        let footer = Some("\n## Related\n\n- [[dcv]]\n\n");
+        assert_eq!(
+            fill(
+                Some("## Steps\n\n{body}\n\n## Expected\n"),
+                "Click.",
+                footer
+            ),
+            "## Steps\n\nClick.\n\n## Expected\n\n## Related\n\n- [[dcv]]\n"
+        );
+        assert_eq!(
+            fill(Some("A design doc first."), "A page.", footer),
+            "A page.\n\nA design doc first.\n\n## Related\n\n- [[dcv]]\n"
+        );
+        assert_eq!(
+            fill(None, "It breaks.", footer),
+            "It breaks.\n\n## Related\n\n- [[dcv]]\n"
+        );
+        assert_eq!(fill(None, "", footer), "## Related\n\n- [[dcv]]\n");
+        assert_eq!(fill(None, "", Some("  \n")), "");
     }
 
     #[test]
@@ -1547,10 +1582,11 @@ mod tests {
             body: "Open the page.",
             ..new("Broken", "bug")
         };
+        // The template comes first, then the folder's footer.
         let t = folder.create(&bug, &mut draws(&["aaaa"])).unwrap();
         assert_eq!(
             text(t),
-            "## Steps\n\nOpen the page.\n\n## Expected\n\n## Actual\n"
+            "## Steps\n\nOpen the page.\n\n## Expected\n\n## Actual\n\n## Related\n\n- [[dcv]]\n"
         );
 
         let design = NewTicket {
@@ -1560,10 +1596,11 @@ mod tests {
         let t = folder.create(&design, &mut draws(&["bbbb"])).unwrap();
         assert_eq!(
             text(t),
-            "A new page.\n\nThe first deliverable is a design doc.\n"
+            "A new page.\n\nThe first deliverable is a design doc.\n\n## Related\n\n- [[dcv]]\n"
         );
 
-        // A kind with no template gets the footer, and so does skipping it.
+        // A kind with no template gets only the footer, and so does skipping
+        // the template.
         let feature = NewTicket {
             body: "Wanted.",
             ..new("Thing", "feature")

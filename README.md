@@ -50,8 +50,10 @@ picks a ticket's priority.
 A new ticket starts from its kind's template, if the folder has one: a file
 `.tk/templates/<kind>.md` beside `.tk.toml`, or an entry in its `[templates]`
 table (the file wins). `{body}` in the template marks where `--body` goes;
-without it the body comes first. Kinds with no template get the `footer`, as
-does `tk new --no-template`.
+without it the body comes first. The folder's `footer` follows the template,
+so a template holds only what's specific to its kind and the footer what
+every ticket gets. `tk new --no-template` leaves out the template but keeps
+the footer.
 
 ```toml
 [templates]
