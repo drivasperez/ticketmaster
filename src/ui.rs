@@ -17,6 +17,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::folder::{Draw, Folder, NewTicket, Scope, Ticket};
+use crate::short::Shorts;
 
 /// Which tickets the list shows, by status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +78,8 @@ pub struct App {
     seen: Vec<(PathBuf, Option<SystemTime>)>,
     /// Status changes made here, newest last, for `u` to take back.
     undo: Vec<Change>,
+    /// How much of each ticket's name to type, to highlight it.
+    shorts: Shorts,
 }
 
 /// A status change made in the viewer.
@@ -104,6 +107,7 @@ impl App {
             message: None,
             seen: vec![],
             undo: vec![],
+            shorts: Shorts::default(),
         };
         app.reload()?;
         Ok(app)
@@ -137,6 +141,7 @@ impl App {
             })
             .collect();
         self.seen = signature(&self.folder.dir);
+        self.shorts = Shorts::new(&self.folder.config.prefix, &self.tickets);
         Ok(())
     }
 
@@ -629,14 +634,16 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
         .map(|&i| {
             let t = &app.tickets[i];
             let status = t.status.as_deref();
-            ListItem::new(Line::from(vec![
-                Span::raw(format!("{:id_w$} ", t.id)).bold(),
+            let mut spans = name_spans(&app.shorts, &t.id);
+            spans.push(Span::raw(" ".repeat(id_w - t.id.len() + 1)));
+            spans.extend([
                 Span::styled(
                     format!("{:status_w$} ", status.unwrap_or("-")),
                     status_style(app, status),
                 ),
                 Span::raw(ellipsis(&t.title, room)),
-            ]))
+            ]);
+            ListItem::new(Line::from(spans))
         })
         .collect();
     let mut filters = vec![match &app.statuses {
@@ -660,6 +667,17 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
         .block(Block::new().borders(Borders::RIGHT).title(title))
         .highlight_style(Style::new().reversed());
     frame.render_stateful_widget(list, area, &mut app.list);
+}
+
+/// A ticket's name as jj shows a change ID: the letters to type bold
+/// magenta, the rest grey.
+fn name_spans(shorts: &Shorts, name: &str) -> Vec<Span<'static>> {
+    let (head, short, rest) = shorts.split(name);
+    vec![
+        Span::raw(head.to_owned()).bold(),
+        Span::raw(short.to_owned()).magenta().bold(),
+        Span::raw(rest.to_owned()).dark_gray(),
+    ]
 }
 
 fn draw_detail(frame: &mut Frame, app: &App, area: Rect) {
@@ -1229,6 +1247,28 @@ mod tests {
             obsidian_url(Path::new("/Users/me/Mobile Documents/DCV-1 A: b.md")),
             "obsidian://open?path=/Users/me/Mobile%20Documents/DCV-1%20A%3A%20b.md"
         );
+    }
+
+    #[test]
+    fn the_list_highlights_the_letters_to_type() {
+        let (_d, mut app) = app();
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        // The third row, under the title and the selected DCV-kkkk, is
+        // DCV-llll: "DCV-" plain, "l" magenta, "lll" grey.
+        let row: String = (0..8).map(|x| buffer[(x, 2)].symbol()).collect();
+        assert_eq!(row, "DCV-llll");
+        assert_eq!(buffer[(3, 2)].fg, Color::Reset);
+        assert_eq!(buffer[(4, 2)].fg, Color::Magenta);
+        assert!(
+            buffer[(4, 2)]
+                .modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        );
+        for x in 5..8 {
+            assert_eq!(buffer[(x, 2)].fg, Color::DarkGray);
+        }
     }
 
     #[test]

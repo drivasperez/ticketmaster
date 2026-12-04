@@ -205,21 +205,44 @@ impl Folder {
     }
 
     /// The ticket a reference names: its full id, or the part after the
-    /// prefix, in any case.
+    /// prefix, in any case, or a prefix of that part that no other ticket
+    /// shares (`kq` for `DCV-kqzv`). A whole name wins over a prefix.
+    /// Numbered names match only whole.
     pub fn find(&self, reference: &str) -> anyhow::Result<Ticket> {
         let (tickets, _) = self.scan()?;
         let want = id::suffix(&self.config.prefix, reference).to_ascii_lowercase();
-        let matches: Vec<_> = tickets
+        let how = |t: &Ticket| {
+            id::matches(
+                &want,
+                &id::suffix(&self.config.prefix, &t.id).to_ascii_lowercase(),
+            )
+        };
+        let (whole, mut prefixed): (Vec<_>, Vec<_>) = tickets
             .into_iter()
-            .filter(|t| id::suffix(&self.config.prefix, &t.id).to_ascii_lowercase() == want)
-            .collect();
-        match matches.len() {
+            .filter(|t| how(t) != id::Match::None)
+            .partition(|t| how(t) == id::Match::Whole);
+        if !whole.is_empty() {
+            return match whole.len() {
+                1 => Ok(whole.into_iter().next().unwrap()),
+                n => bail!(
+                    "{reference} names {n} tickets; run `tk doctor` to sort out the duplicate"
+                ),
+            };
+        }
+        match prefixed.len() {
             0 => bail!("no ticket {reference} in {}", self.dir.display()),
-            1 => Ok(matches.into_iter().next().unwrap()),
-            _ => bail!(
-                "{reference} names {} tickets; run `tk doctor` to sort out the duplicate",
-                matches.len()
-            ),
+            1 => Ok(prefixed.remove(0)),
+            n => {
+                prefixed.sort_by_key(|t| id::natural(&t.id));
+                let candidates: Vec<String> = prefixed
+                    .iter()
+                    .map(|t| format!("  {} {}", t.id, t.title))
+                    .collect();
+                bail!(
+                    "{reference} could be any of {n} tickets; type more of the name:\n{}",
+                    candidates.join("\n")
+                )
+            }
         }
     }
 
@@ -846,6 +869,66 @@ mod tests {
         }
         assert_eq!(folder.find("42").unwrap().title, "Old");
         assert!(folder.find("zzzz").is_err());
+    }
+
+    #[test]
+    fn a_unique_prefix_finds_a_ticket() {
+        let (_d, folder) = folder();
+        folder
+            .create(&new("One", "bug"), &mut draws(&["kqzv"]))
+            .unwrap();
+        folder
+            .create(&new("Two", "bug"), &mut draws(&["kxyz"]))
+            .unwrap();
+        for r in ["kq", "KQ", "DCV-kq", "dcv-kqz"] {
+            assert_eq!(folder.find(r).unwrap().title, "One", "{r}");
+        }
+        assert_eq!(folder.find("kx").unwrap().title, "Two");
+        assert!(folder.find("kqa").is_err());
+        assert!(folder.find("").is_err());
+        assert!(folder.find("DCV-").is_err());
+    }
+
+    #[test]
+    fn an_ambiguous_prefix_lists_the_candidates() {
+        let (_d, folder) = folder();
+        folder
+            .create(&new("One", "bug"), &mut draws(&["kqzv"]))
+            .unwrap();
+        folder
+            .create(&new("Two", "bug"), &mut draws(&["kqab"]))
+            .unwrap();
+        let e = folder.find("kq").unwrap_err().to_string();
+        assert!(e.contains("could be any of 2"), "{e}");
+        assert!(e.contains("DCV-kqab Two"), "{e}");
+        assert!(e.contains("DCV-kqzv One"), "{e}");
+    }
+
+    #[test]
+    fn a_number_matches_only_whole() {
+        let (_d, folder) = folder();
+        fs::write(
+            folder.dir.join("DCV-42 Old.md"),
+            "---\nid: DCV-42\nstatus: done\n---\n",
+        )
+        .unwrap();
+        assert!(folder.find("4").is_err());
+        assert!(folder.find("DCV-4").is_err());
+        assert_eq!(folder.find("42").unwrap().title, "Old");
+    }
+
+    #[test]
+    fn a_whole_name_wins_over_a_longer_one_it_starts() {
+        let (_d, folder) = folder();
+        for (name, title) in [("DCV-kq", "Short"), ("DCV-kqzv", "Long")] {
+            fs::write(
+                folder.dir.join(format!("{name} {title}.md")),
+                format!("---\nid: {name}\nstatus: todo\n---\n"),
+            )
+            .unwrap();
+        }
+        assert_eq!(folder.find("kq").unwrap().title, "Short");
+        assert_eq!(folder.find("kqz").unwrap().title, "Long");
     }
 
     #[test]

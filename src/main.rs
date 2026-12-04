@@ -8,6 +8,7 @@ use serde_json::json;
 use ticketmaster::config::{self, Config, Folders};
 use ticketmaster::folder::{Fix, Folder, NewTicket, Scope, Ticket};
 use ticketmaster::id;
+use ticketmaster::short::{Color, Shorts};
 
 /// Tickets as markdown notes, safe for several agents at once.
 #[derive(Parser)]
@@ -174,23 +175,31 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 })
                 .filter(|t| kind.is_empty() || t.kind.as_ref().is_some_and(|k| kind.contains(k)))
                 .collect();
+            let shorts = Shorts::of(&folder)?;
             if json {
+                let tickets = tickets
+                    .iter()
+                    .map(|t| with_short(t, &shorts))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
                 println!("{}", serde_json::to_string_pretty(&tickets)?);
             } else {
-                print_table(&tickets);
+                print_table(&tickets, &shorts, Color::detect());
             }
         }
         Command::Show { ticket, json } => {
             let folder = open()?;
             let t = folder.find(&ticket)?;
             let text = std::fs::read_to_string(&t.path)?;
+            let shorts = Shorts::of(&folder)?;
             if json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({ "ticket": t, "text": text }))?
+                    serde_json::to_string_pretty(
+                        &json!({ "ticket": with_short(&t, &shorts)?, "text": text })
+                    )?
                 );
             } else {
-                println!("{}", t.path.display());
+                println!("{}", shorts.paint_path(&t.path, &t.id, Color::detect()));
                 print!("{text}");
             }
         }
@@ -225,10 +234,18 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 },
                 &mut id::draw,
             )?;
+            let shorts = Shorts::of(&folder)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&t)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&with_short(&t, &shorts)?)?
+                );
             } else {
-                println!("{} {}", t.id, t.path.display());
+                println!(
+                    "{} {}",
+                    shorts.paint(&t.id, Color::detect()),
+                    t.path.display()
+                );
             }
         }
         Command::Set { ticket, fields } => {
@@ -295,15 +312,25 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_table(tickets: &[Ticket]) {
+/// A ticket as JSON, with `short`: the letters of its name to type, or null
+/// for a numbered name.
+fn with_short(t: &Ticket, shorts: &Shorts) -> anyhow::Result<serde_json::Value> {
+    let mut v = serde_json::to_value(t)?;
+    v["short"] = json!(shorts.short(&t.id));
+    Ok(v)
+}
+
+fn print_table(tickets: &[Ticket], shorts: &Shorts, color: Color) {
     let w = |f: &dyn Fn(&Ticket) -> usize| tickets.iter().map(f).max().unwrap_or(0);
     let id_w = w(&|t| t.id.len());
     let status_w = w(&|t| t.status.as_deref().unwrap_or("-").len());
     let kind_w = w(&|t| t.kind.as_deref().unwrap_or("-").len());
     for t in tickets {
+        // Pad by the name's own width; colour codes take no room.
+        let pad = " ".repeat(id_w - t.id.len());
         println!(
-            "{:id_w$}  {:status_w$}  {:kind_w$}  {}",
-            t.id,
+            "{}{pad}  {:status_w$}  {:kind_w$}  {}",
+            shorts.paint(&t.id, color),
             t.status.as_deref().unwrap_or("-"),
             t.kind.as_deref().unwrap_or("-"),
             t.title

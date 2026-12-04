@@ -14,7 +14,7 @@ live; don't guess.
 
 ```sh
 tk list                         # open tickets; --all, --status S, --kind K, --json
-tk show DCV-kqzv                # print a ticket (any case; `kqzv` works too)
+tk show DCV-kqzv                # print a ticket (any case; `kqzv`, or a unique prefix like `kq`, works too)
 tk new "Title" --kind bug --body-file - <<'MD'
 What is wrong, why it matters, and how we'll know it's fixed.
 MD
@@ -26,6 +26,14 @@ tk config                       # the folder's prefix, statuses and kinds
 `tk new` prints the new ticket's name and path. Name tickets by that name
 in prose, commits and views, such as `DCV-kqzv`. Names never change, so
 they are safe to quote.
+
+Any command that takes a ticket also takes a prefix of the letters after
+the folder's prefix, such as `kq`, when no other ticket starts with it; an
+ambiguous prefix fails and lists the candidates. Numbered names such as
+`DCV-42` match only whole. `tk list`, `tk show` and `tk new` highlight the
+shortest prefix that works on a terminal, and `--json` gives it as `short`.
+Quote full names in prose, since a prefix stops being unique as tickets
+are added.
 
 ## Conventions
 

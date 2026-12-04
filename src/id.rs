@@ -34,6 +34,60 @@ pub fn suffix<'a>(prefix: &str, name: &'a str) -> &'a str {
     }
 }
 
+/// Whether a name part is an older number, such as `42`.
+pub fn is_number(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// How a typed name part matches a ticket's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Match {
+    /// The whole part, such as `kqzv` for `kqzv`.
+    Whole,
+    /// The start of a lettered part, such as `kq` for `kqzv`.
+    Prefix,
+    None,
+}
+
+/// How `want` matches a ticket's name part `have`, both lowercased. A
+/// lettered part matches any prefix of it; a numbered part matches only
+/// whole, since `4` is a different number from `42`, not part of it.
+pub fn matches(want: &str, have: &str) -> Match {
+    if want == have {
+        Match::Whole
+    } else if !want.is_empty() && !is_number(want) && !is_number(have) && have.starts_with(want) {
+        Match::Prefix
+    } else {
+        Match::None
+    }
+}
+
+/// For each lowercased name part, how much of it names it alone: the
+/// shortest prefix, at least one letter, that `matches` no other part. A
+/// numbered part, or one no prefix singles out (a duplicate), gets its
+/// whole length.
+pub fn shortest_unique(parts: &[&str]) -> Vec<usize> {
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            if is_number(part) {
+                return part.len();
+            }
+            (1..part.len())
+                .filter(|&n| part.is_char_boundary(n))
+                .find(|&n| {
+                    let want = &part[..n];
+                    parts
+                        .iter()
+                        .enumerate()
+                        .all(|(j, other)| j == i || matches(want, other) == Match::None)
+                })
+                .unwrap_or(part.len())
+        })
+        .collect()
+}
+
 /// A sort key that puts `DCV-9` before `DCV-10`, and letter names after
 /// numbered ones.
 pub fn natural(name: &str) -> (String, u64, String) {
@@ -91,6 +145,35 @@ mod tests {
         assert_eq!(suffix("DCV", "kqzv"), "kqzv");
         assert_eq!(suffix("DCV", "DCV-"), "DCV-");
         assert_eq!(suffix("DCV", "DCVX-1"), "DCVX-1");
+    }
+
+    #[test]
+    fn a_prefix_matches_letters_but_not_numbers() {
+        assert_eq!(matches("kqzv", "kqzv"), Match::Whole);
+        assert_eq!(matches("kq", "kqzv"), Match::Prefix);
+        assert_eq!(matches("kz", "kqzv"), Match::None);
+        assert_eq!(matches("", "kqzv"), Match::None);
+        assert_eq!(matches("42", "42"), Match::Whole);
+        assert_eq!(matches("4", "42"), Match::None);
+    }
+
+    #[test]
+    fn the_shortest_unique_prefix_goes_past_shared_letters() {
+        assert_eq!(
+            shortest_unique(&["kqzv", "kqzw", "kxyz", "lmno"]),
+            [4, 4, 2, 1]
+        );
+        assert_eq!(shortest_unique(&["kqzv", "kqab"]), [3, 3]);
+    }
+
+    #[test]
+    fn a_lone_ticket_needs_one_letter() {
+        assert_eq!(shortest_unique(&["kqzv"]), [1]);
+    }
+
+    #[test]
+    fn numbers_and_duplicates_need_their_whole_part() {
+        assert_eq!(shortest_unique(&["42", "kqzv", "kqzv", "4"]), [2, 4, 4, 1]);
     }
 
     #[test]
