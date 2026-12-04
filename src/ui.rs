@@ -72,6 +72,8 @@ enum PriorityColumn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Panes {
     list: Rect,
+    /// The list's rows, inside its title and rule.
+    rows: Rect,
     detail: Rect,
     /// The ticket's text, inside the pane's padding.
     text: Rect,
@@ -801,8 +803,9 @@ impl App {
     /// Handles the mouse. The wheel scrolls whichever pane the pointer is
     /// over, as the last draw laid them out: over the list it moves the
     /// selection, over the ticket it scrolls the text and keeps the
-    /// selection. A left click on a link in the ticket follows it. Pickers
-    /// and help ignore the mouse.
+    /// selection. A left click on a link in the ticket follows it, and one
+    /// on a row of the list selects that ticket. Pickers and help ignore
+    /// the mouse.
     pub fn mouse(&mut self, event: MouseEvent) -> Action {
         if !matches!(self.mode, Mode::Normal | Mode::Search) {
             return Action::None;
@@ -813,6 +816,10 @@ impl App {
             MouseEventKind::ScrollUp => -1,
             MouseEventKind::Down(MouseButton::Left) => {
                 let Some(link) = self.link_at(at) else {
+                    if let Some(row) = self.row_at(at) {
+                        self.message = None;
+                        self.select(Some(row));
+                    }
                     return Action::None;
                 };
                 self.message = None;
@@ -833,6 +840,17 @@ impl App {
             self.scroll_by(by * WHEEL_LINES);
         }
         Action::None
+    }
+
+    /// The list row the last draw put at a point on the screen, if any: not
+    /// the title, the rule or the empty space below the last row.
+    fn row_at(&self, at: ratatui::layout::Position) -> Option<usize> {
+        let rows = self.panes.rows;
+        if !rows.contains(at) {
+            return None;
+        }
+        let row = self.list.offset() + usize::from(at.y - rows.y);
+        (row < self.shown.len()).then_some(row)
     }
 
     /// The link the last draw put at a point on the screen, if any.
@@ -1614,9 +1632,10 @@ fn tree_marks(app: &App, row: usize) -> String {
 }
 
 fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, widths: &RowWidths, rule: Borders) {
-    let block = Block::new().borders(rule);
+    let block = Block::new().borders(rule).title(list_title(app));
+    app.panes.rows = block.inner(area);
     // The rule beside the list takes a column; one below it takes none.
-    let inner = block.inner(area).width as usize;
+    let inner = app.panes.rows.width as usize;
     let (status_col, priority_col) = widths.columns(inner);
     let room = inner.saturating_sub(widths.lead(status_col, priority_col));
     let items: Vec<ListItem> = app
@@ -1674,9 +1693,8 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, widths: &RowWidths, r
             ListItem::new(Line::from(spans))
         })
         .collect();
-    let title = list_title(app);
     let list = List::new(items)
-        .block(block.title(title))
+        .block(block)
         .highlight_style(Style::new().reversed());
     frame.render_stateful_widget(list, area, &mut app.list);
 }
@@ -2577,6 +2595,7 @@ const HELP: &[(&str, &str)] = &[
     ("g G", "first, last"),
     ("J K PgDn PgUp ^d ^u", "scroll the ticket"),
     ("wheel", "scroll the list or ticket under it"),
+    ("click", "select the ticket in a row of the list"),
     ("/", "search names, titles and text"),
     ("f", "filter by status: open, all, then each"),
     ("t", "filter by kind"),
@@ -4490,6 +4509,71 @@ mod tests {
                 "{w}x{h}"
             );
         }
+    }
+
+    /// The scrolling fixture with enough tickets that the list scrolls in
+    /// any pane.
+    fn many() -> (tempfile::TempDir, App) {
+        let (dir, _) = scrolling();
+        for n in 60..100 {
+            fs::write(
+                dir.path().join(format!("DCV-{n} Ticket number {n}.md")),
+                format!("---\nid: DCV-{n}\nstatus: todo\nkind: bug\ncreated: 2026-12-04T00:00:00Z\n---\nText.\n"),
+            )
+            .unwrap();
+        }
+        let app = App::new(Folder::open(dir.path()).unwrap()).unwrap();
+        (dir, app)
+    }
+
+    #[test]
+    fn clicking_a_row_in_the_list_selects_it() {
+        for (w, h, want) in [(85, 60, Split::Stacked), (200, 50, Split::Beside)] {
+            let (_d, mut app) = many();
+            screen_at(&mut app, w, h);
+            assert_eq!(app.split, Some(want));
+            // Scroll the list down, then the ticket's text.
+            press(&mut app, "G");
+            screen_at(&mut app, w, h);
+            press(&mut app, "kkkk");
+            let s = screen_at(&mut app, w, h);
+            let offset = app.list.offset();
+            assert!(offset > 0, "{w}x{h}\n{s}");
+            app.scroll = 2;
+            // The third row shown, under the title.
+            let rows = app.panes.rows;
+            let y = rows.y + 2;
+            let want_id = app.tickets[app.shown[offset + 2]].id.clone();
+            let line = s.lines().nth(usize::from(y)).unwrap();
+            assert!(line.contains(app.shorts.bare(&want_id)), "{w}x{h}\n{s}");
+            assert_eq!(click(&mut app, (rows.x + 1, y)), Action::None);
+            assert_eq!(app.selected().unwrap().id, want_id, "{w}x{h}");
+            assert_eq!(app.scroll, 0, "{w}x{h}");
+            // The click didn't move the list.
+            screen_at(&mut app, w, h);
+            assert_eq!(app.list.offset(), offset, "{w}x{h}");
+            // A click on the list's title selects nothing.
+            click(&mut app, (rows.x + 1, rows.y - 1));
+            assert_eq!(app.selected().unwrap().id, want_id, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn a_click_below_the_last_row_does_nothing() {
+        let (_d, mut app) = many();
+        press(&mut app, "/number 9\n");
+        let s = screen_at(&mut app, 200, 50);
+        assert_eq!(app.split, Some(Split::Beside));
+        assert_eq!(app.shown.len(), 10, "{s}");
+        press(&mut app, "j");
+        let before = app.selected().unwrap().id.clone();
+        let rows = app.panes.rows;
+        assert!(rows.height > 12, "{s}");
+        click(&mut app, (rows.x + 1, rows.y + 11));
+        assert_eq!(app.selected().unwrap().id, before);
+        // The last row itself is a row.
+        click(&mut app, (rows.x + 1, rows.y + 9));
+        assert_eq!(app.selected().unwrap().id, "DCV-99");
     }
 
     #[test]

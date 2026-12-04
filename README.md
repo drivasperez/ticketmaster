@@ -189,7 +189,8 @@ heading too long for its column is cut but keeps its count, and a column
 with more tickets than room says how many more. The help (`?`) is as wide
 as the pane allows and scrolls with `j` and `k` when it's taller. The mouse
 wheel scrolls whichever pane is under the pointer: over the list it moves
-the selection, over the ticket it scrolls the text.
+the selection, over the ticket it scrolls the text. A click on a row of
+the list selects that ticket.
 
 Making a ticket with `n` or taking back a status change with `u` leaves
 the filters and search as they were. The ticket is selected if they
