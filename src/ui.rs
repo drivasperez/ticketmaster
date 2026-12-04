@@ -193,8 +193,19 @@ pub struct App {
     reveal: bool,
     /// Where the last draw put the ticket's links, for a click.
     hits: Vec<Hit>,
-    /// The tickets links were followed from, latest last, for Backspace.
-    back: Vec<String>,
+    /// The tickets links were followed from, latest last, each with the
+    /// filters it was seen through, for Backspace.
+    back: Vec<(String, Filters)>,
+}
+
+/// The list's filters and search, kept with a ticket a link was followed
+/// from so going back puts them back too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Filters {
+    statuses: Statuses,
+    kind: Option<String>,
+    assignee: Option<String>,
+    query: String,
 }
 
 /// A status change made in the viewer.
@@ -523,7 +534,7 @@ impl App {
     }
 
     /// Takes back the last status change made here, unless the ticket has
-    /// changed status since, and selects the ticket.
+    /// changed status since, and selects the ticket if the filters show it.
     fn undo(&mut self) -> anyhow::Result<()> {
         self.writable()?;
         let Some(change) = self.undo.pop() else {
@@ -544,14 +555,36 @@ impl App {
         };
         self.folder
             .set(&change.id, &[("status".into(), from.clone())])?;
-        self.message = Some(format!("{bare} is {from} again"));
         self.load()?;
-        // Show it even if the filters would hide it now.
-        if !self.passes(&change.id) {
-            self.clear_filters(Statuses::All);
-        }
-        self.refilter(Some(&change.id));
+        let hidden = self.keep_view_for(&change.id);
+        self.message = Some(format!("{bare} is {from} again{hidden}"));
         Ok(())
+    }
+
+    /// After a change to the ticket named `id`, selects it if the filters
+    /// show it, and otherwise keeps the selection where it was. The filters
+    /// stay as they are either way; gives what the bar should add when they
+    /// hide the ticket.
+    fn keep_view_for(&mut self, id: &str) -> &'static str {
+        if self.passes(id) {
+            self.refilter(Some(id));
+            ""
+        } else {
+            let keep = self.list.selected().and_then(|i| self.shown.get(i));
+            let keep = keep.map(|&i| self.tickets[i].id.clone());
+            self.refilter(keep.as_deref());
+            ", hidden by the current filter"
+        }
+    }
+
+    /// The list's filters and search as they are.
+    fn filters(&self) -> Filters {
+        Filters {
+            statuses: self.statuses.clone(),
+            kind: self.kind.clone(),
+            assignee: self.assignee.clone(),
+            query: self.query.clone(),
+        }
     }
 
     /// Drops the kind, assignee and search filters and shows `statuses`,
@@ -853,7 +886,8 @@ impl App {
             if let Some(from) = self.selected().map(|t| t.id.clone())
                 && from != id
             {
-                self.back.push(from);
+                let filters = self.filters();
+                self.back.push((from, filters));
             }
             self.show(&id);
             return Ok(Action::None);
@@ -869,14 +903,19 @@ impl App {
         Ok(Action::Open(obsidian_url(&path)))
     }
 
-    /// Goes back to the ticket the last link followed came from.
+    /// Goes back to the ticket the last link followed came from, with the
+    /// filters and search it was seen through.
     fn go_back(&mut self) -> anyhow::Result<()> {
-        let Some(id) = self.back.pop() else {
+        let Some((id, filters)) = self.back.pop() else {
             anyhow::bail!("nowhere to go back to");
         };
         if !self.tickets.iter().any(|t| t.id == id) {
             anyhow::bail!("{} is gone", self.folder.config.bare(&id));
         }
+        self.statuses = filters.statuses;
+        self.kind = filters.kind;
+        self.assignee = filters.assignee;
+        self.query = filters.query;
         self.show(&id);
         Ok(())
     }
@@ -1013,12 +1052,12 @@ impl App {
                             },
                             draw,
                         )?;
-                        self.message = Some(format!("made {}", self.folder.config.bare(&t.id)));
-                        // Show it even if the filters would hide it.
-                        self.clear_filters(Statuses::Open);
-                        self.list.select(None);
+                        // The filters stay; the editor opens the new ticket
+                        // whether or not they show it.
                         self.load()?;
-                        self.refilter(Some(&t.id));
+                        let hidden = self.keep_view_for(&t.id);
+                        let bare = self.folder.config.bare(&t.id);
+                        self.message = Some(format!("made {bare}{hidden}"));
                         return Ok(Action::Edit(t.path));
                     }
                     _ => {}
@@ -2546,13 +2585,16 @@ const HELP: &[(&str, &str)] = &[
     ("s", "pick a status (1–9 or Enter)"),
     ("] [", "next or previous status"),
     ("p", "pick a priority (1–9 or Enter)"),
-    ("u", "undo the last status change"),
-    ("n", "new ticket"),
+    ("u", "undo the last status change (filters stay)"),
+    ("n", "new ticket (filters stay)"),
     ("e Enter", "edit in $EDITOR"),
     ("o", "open in Obsidian"),
     ("Tab ⇧Tab", "mark the next or previous link"),
     ("Enter click", "follow the marked or clicked link"),
-    ("⌫ -", "back to where the link was followed from"),
+    (
+        "⌫ -",
+        "back to where the link was followed from, filters and all",
+    ),
     ("r", "reload (changes show by themselves)"),
     ("b", "board: a column per status (b again: list)"),
     ("w", "who: by assignee, and what's ready (w: list)"),
@@ -2979,7 +3021,7 @@ mod tests {
     }
 
     #[test]
-    fn undo_shows_the_ticket_even_when_filters_would_hide_it() {
+    fn undo_keeps_the_filters_and_says_when_they_hide_the_ticket() {
         let (_d, mut app) = app();
         // Beta: doing -> done.
         press(&mut app, "j]");
@@ -2987,12 +3029,19 @@ mod tests {
         press(&mut app, "fffff");
         assert_eq!(app.statuses, Statuses::Only("done".into()));
         assert_eq!(ids(&app), ["DCV-llll", "DCV-mmmm"]);
-        // Undo makes Beta doing again, which the filter hides, so the
-        // filter widens to show it, selected.
+        press(&mut app, "j");
+        assert_eq!(app.selected().unwrap().id, "DCV-mmmm");
+        // Undo makes Beta doing again, which the filter hides: the filter
+        // stays, the selection stays on Gamma, and the bar says so.
         press(&mut app, "u");
-        assert_eq!(app.statuses, Statuses::All);
-        assert_eq!(app.selected().unwrap().id, "DCV-llll");
-        assert_eq!(app.selected().unwrap().status.as_deref(), Some("doing"));
+        assert_eq!(app.statuses, Statuses::Only("done".into()));
+        assert_eq!(ids(&app), ["DCV-mmmm"]);
+        assert_eq!(app.selected().unwrap().id, "DCV-mmmm");
+        assert_eq!(
+            app.folder.find("llll").unwrap().status.as_deref(),
+            Some("doing")
+        );
+        assert!(screen(&mut app).contains("llll is doing again, hidden by the current filter"));
     }
 
     #[test]
@@ -3150,30 +3199,62 @@ mod tests {
     }
 
     #[test]
-    fn n_shows_the_new_ticket_even_when_filtered_by_assignee() {
-        // Regression: the assignee filter stayed on, hiding the new ticket,
-        // so the editor opened whichever ticket was first instead.
+    fn n_edits_the_new_ticket_even_when_filtered_by_assignee() {
+        // Regression: the assignee filter hid the new ticket, so the editor
+        // opened whichever ticket was first instead.
         let (_d, mut app) = with_claim();
         press(&mut app, "a");
         assert_eq!(ids(&app), ["DCV-nnnn"]);
         let action = press(&mut app, "nDelta\n\n");
-        assert_eq!(app.assignee, None);
-        let t = app.selected().unwrap().clone();
-        assert_eq!(t.id, "DCV-zzzz");
+        let t = app.folder.find("zzzz").unwrap();
         assert_eq!(action, Action::Edit(t.path));
+        // The filter stays, and so does the selection.
+        assert_eq!(app.assignee.as_deref(), Some("agent-a"));
+        assert_eq!(app.selected().unwrap().id, "DCV-nnnn");
+        assert!(screen(&mut app).contains("made zzzz, hidden by the current filter"));
     }
 
     #[test]
-    fn undo_shows_the_ticket_even_when_filtered_by_assignee() {
-        // Regression: undo cleared every filter but the assignee one.
+    fn n_keeps_the_status_filter_after_the_editor_closes() {
+        // Regression (TM-qsuk): making a ticket put the filters back to
+        // their defaults.
+        let (_d, mut todo) = app();
+        // Filter to todo only: open, all, draft, todo.
+        press(&mut todo, "fff");
+        assert_eq!(todo.statuses, Statuses::Only("todo".into()));
+        let action = press(&mut todo, "nDelta\n\n");
+        let t = todo.folder.find("zzzz").unwrap();
+        assert_eq!(action, Action::Edit(t.path));
+        // The viewer reloads when the editor closes.
+        todo.reload().unwrap();
+        assert_eq!(todo.statuses, Statuses::Only("todo".into()));
+        // A new ticket is todo, so the filter shows it, selected.
+        assert_eq!(ids(&todo), ["DCV-kkkk", "DCV-zzzz"]);
+        assert_eq!(todo.selected().unwrap().id, "DCV-zzzz");
+        // Filtered to done, the new ticket is hidden and the bar says so.
+        let (_e, mut done) = app();
+        press(&mut done, "fffff");
+        assert_eq!(done.statuses, Statuses::Only("done".into()));
+        press(&mut done, "nDelta\n\n");
+        done.reload().unwrap();
+        assert_eq!(done.statuses, Statuses::Only("done".into()));
+        assert_eq!(ids(&done), ["DCV-mmmm"]);
+        assert!(screen(&mut done).contains("made zzzz, hidden by the current filter"));
+    }
+
+    #[test]
+    fn undo_keeps_the_assignee_filter() {
         let (_d, mut app) = with_claim();
         // Alpha: todo -> doing, then show only agent-a's tickets.
         press(&mut app, "]a");
         assert_eq!(ids(&app), ["DCV-nnnn"]);
         press(&mut app, "u");
-        assert_eq!(app.assignee, None);
-        assert_eq!(app.selected().unwrap().id, "DCV-kkkk");
-        assert_eq!(app.selected().unwrap().status.as_deref(), Some("todo"));
+        assert_eq!(app.assignee.as_deref(), Some("agent-a"));
+        assert_eq!(app.selected().unwrap().id, "DCV-nnnn");
+        assert_eq!(
+            app.folder.find("kkkk").unwrap().status.as_deref(),
+            Some("todo")
+        );
     }
 
     #[test]
@@ -3548,9 +3629,11 @@ mod tests {
         let s = screen_at(&mut app, 100, 30);
         assert!(s.contains("Finished."), "{s}");
         assert!(s.contains("⌫ back"), "{s}");
-        // Backspace goes back to Alpha, and - does too, after Beta.
+        // Backspace goes back to Alpha, and to the open filter it was seen
+        // through; - does too, after Beta.
         hit_key(&mut app, KeyCode::Backspace);
         assert_eq!(app.selected().unwrap().id, "DCV-kkkk");
+        assert_eq!(app.statuses, Statuses::Open);
         let s = screen_at(&mut app, 100, 30);
         click(&mut app, spot(&s, "DCV-llll Beta"));
         assert_eq!(app.selected().unwrap().id, "DCV-llll");
@@ -3576,6 +3659,11 @@ mod tests {
         assert_eq!(app.selected().unwrap().id, "DCV-llll");
         assert_eq!(app.query, "");
         assert_eq!(app.statuses, Statuses::Open);
+        // Going back puts the search back too.
+        hit_key(&mut app, KeyCode::Backspace);
+        assert_eq!(app.query, "project");
+        assert_eq!(ids(&app), ["DCV-kkkk"]);
+        assert_eq!(app.selected().unwrap().id, "DCV-kkkk");
     }
 
     #[test]

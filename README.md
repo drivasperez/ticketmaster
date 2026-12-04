@@ -191,11 +191,16 @@ as the pane allows and scrolls with `j` and `k` when it's taller. The mouse
 wheel scrolls whichever pane is under the pointer: over the list it moves
 the selection, over the ticket it scrolls the text.
 
+Making a ticket with `n` or taking back a status change with `u` leaves
+the filters and search as they were. The ticket is selected if they
+show it; if they hide it, the selection stays where it was and the bar
+says so, as in `made kqzv, hidden by the current filter`.
+
 Links in a ticket's text can be followed: click one, or mark it with `Tab`
 and `Shift-Tab` and press `Enter` (`Esc` lets go of the mark). A wiki link
 to a ticket in the folder, shown in its status's colour, selects that
 ticket, clearing the filters if they hide it, and `Backspace` or `-` goes
-back. Any other wiki link opens in Obsidian, found by name in the vault the
+back, putting back the filters and search too. Any other wiki link opens in Obsidian, found by name in the vault the
 folder is in, and a web address, as a markdown link, an autolink or bare in
 the text, opens in the default browser.
 
