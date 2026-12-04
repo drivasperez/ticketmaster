@@ -19,6 +19,8 @@ tk new "Title" --kind bug --body-file - <<'MD'
 What is wrong, why it matters, and how we'll know it's fixed.
 MD
 tk set DCV-kqzv status=doing    # any front-matter field; status and kind are checked
+tk note DCV-kqzv --as claude-2 "Reproduced it; the lock fixes it."
+                                # or --body-file -; TK_AS sets the author
 tk doctor                       # report duplicate ids, notes with no id, bad statuses, broken links
 tk config                       # the folder's prefix, statuses and kinds
 ```
@@ -41,6 +43,10 @@ are added.
   why, and how to test it. Add `--tag ai-written` when you wrote it.
 - Don't edit `id` or `created`. To change a ticket's prose, edit its file
   directly; tk only manages the front matter.
+- Record progress and findings with `tk note`, not by rewriting the
+  ticket's prose. It adds a timestamped line under `## Notes`, above
+  `## Related`. Sign notes with `--as` or `TK_AS`.
+- When you finish a ticket, leave a note saying what changed and where.
 - Only the agent that implements a ticket marks it done, unless the user
   says otherwise.
 - `tk doctor --fix` renames notes, which rewrites links to them. Run it only

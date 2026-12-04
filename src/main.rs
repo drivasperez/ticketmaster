@@ -72,6 +72,19 @@ enum Command {
         #[arg(required = true)]
         fields: Vec<String>,
     },
+    /// Add a timestamped note to a ticket's Notes section
+    Note {
+        ticket: String,
+        /// The note's text
+        #[arg(conflicts_with = "body_file", required_unless_present = "body_file")]
+        text: Option<String>,
+        /// Read the note from a file, or `-` for stdin
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+        /// Who is writing it, such as claude-2
+        #[arg(long = "as", env = "TK_AS")]
+        author: Option<String>,
+    },
     /// Report what is wrong in the folder; exits 1 if anything is
     Doctor {
         /// Give notes with no id one, and new ids to all but the oldest of
@@ -264,6 +277,26 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 println!("{} {}: {from} → {}", set.ticket.id, c.field, c.to);
             }
         }
+        Command::Note {
+            ticket,
+            text,
+            body_file,
+            author,
+        } => {
+            let folder = open()?;
+            let text = match (text, body_file) {
+                (Some(t), _) => t,
+                (None, Some(p)) => read_body_file(&p)?,
+                (None, None) => bail!("give the note's text or --body-file"),
+            };
+            let t = folder.note(
+                &ticket,
+                author.as_deref(),
+                &text,
+                &ticketmaster::folder::note_stamp(),
+            )?;
+            println!("{} {}", t.id, t.path.display());
+        }
         Command::Doctor { fix, json } => {
             let folder = open()?;
             let fix = if fix { Fix::Apply } else { Fix::Report };
@@ -318,6 +351,16 @@ fn with_short(t: &Ticket, shorts: &Shorts) -> anyhow::Result<serde_json::Value> 
     let mut v = serde_json::to_value(t)?;
     v["short"] = json!(shorts.short(&t.id));
     Ok(v)
+}
+
+/// A file's text, or stdin's for `-`.
+fn read_body_file(path: &Path) -> anyhow::Result<String> {
+    if path == Path::new("-") {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s)?;
+        return Ok(s);
+    }
+    std::fs::read_to_string(path).with_context(|| format!("can't read {}", path.display()))
 }
 
 fn print_table(tickets: &[Ticket], shorts: &Shorts, color: Color) {

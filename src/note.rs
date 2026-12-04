@@ -223,6 +223,128 @@ pub fn rewrite_links(text: &str, from: &str, to: &str) -> String {
     out
 }
 
+/// The heading of the section notes are kept under.
+pub const NOTES: &str = "## Notes";
+
+/// One note as a list item: `- 2026-12-04 15:20 claude-2: text`. Further
+/// lines of a long note are indented so they stay in the item.
+pub fn note_entry(stamp: &str, author: Option<&str>, text: &str) -> String {
+    let mut lines = text.trim().lines();
+    let first = lines.next().unwrap_or("");
+    let mut entry = match author.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(author) => format!("- {stamp} {author}: {first}\n"),
+        None => format!("- {stamp}: {first}\n"),
+    };
+    for line in lines {
+        let line = line.trim_end();
+        if line.is_empty() {
+            entry.push('\n');
+        } else {
+            entry.push_str(&format!("  {line}\n"));
+        }
+    }
+    entry
+}
+
+/// The body's lines outside front matter and fenced code blocks, each with
+/// its byte offset in the text.
+fn body_lines(text: &str) -> Vec<(usize, &str)> {
+    let mut offset = 0;
+    let mut lines = text.split_inclusive('\n').peekable();
+    if text.starts_with("---\n") {
+        // Skip the opening fence, the front matter and the closing fence.
+        offset += lines.next().map_or(0, str::len);
+        for line in lines.by_ref() {
+            offset += line.len();
+            if line.trim_end() == "---" {
+                break;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut fence: Option<&str> = None;
+    for line in lines {
+        let here = offset;
+        offset += line.len();
+        let trimmed = line.trim_start();
+        if let Some(f) = fence {
+            if trimmed.starts_with(f) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(f) = ["```", "~~~"].into_iter().find(|f| trimmed.starts_with(f)) {
+            fence = Some(f);
+            continue;
+        }
+        out.push((here, line));
+    }
+    out
+}
+
+/// How deep a heading line is (`## X` is 2), or None for other lines.
+fn heading_level(line: &str) -> Option<usize> {
+    let hashes = line.chars().take_while(|&c| c == '#').count();
+    (hashes > 0 && line[hashes..].starts_with([' ', '\n'])).then_some(hashes)
+}
+
+/// The text with `entry` added as the last item under `## Notes`. Without
+/// that section, one is made just above the `footer` heading (such as
+/// `## Related`), or at the end if there's no footer. Nothing else in the
+/// text changes.
+pub fn add_note(text: &str, entry: &str, footer: &str) -> String {
+    let lines = body_lines(text);
+    let notes = lines.iter().position(|(_, l)| l.trim_end() == NOTES);
+    if let Some(i) = notes {
+        // The section runs to the next heading at its level or above. The
+        // entry goes after its last line that isn't blank.
+        let mut at = lines[i].0 + lines[i].1.len();
+        for (offset, line) in &lines[i + 1..] {
+            if heading_level(line).is_some_and(|l| l <= 2) {
+                break;
+            }
+            if !line.trim().is_empty() {
+                at = offset + line.len();
+            }
+        }
+        let (before, after) = text.split_at(at);
+        let gap = if at == lines[i].0 + lines[i].1.len() {
+            "\n"
+        } else {
+            ""
+        };
+        let newline = if before.ends_with('\n') { "" } else { "\n" };
+        return format!("{before}{newline}{gap}{entry}{after}");
+    }
+    let section = format!("{NOTES}\n\n{entry}");
+    let footer = footer.trim();
+    let at = lines
+        .iter()
+        .find(|(_, l)| !footer.is_empty() && l.trim_end() == footer)
+        .map(|(offset, _)| *offset);
+    match at {
+        Some(at) => {
+            let (before, after) = text.split_at(at);
+            let gap = if before.ends_with("\n\n") || before.trim().is_empty() {
+                ""
+            } else {
+                "\n"
+            };
+            format!("{before}{gap}{section}\n{after}")
+        }
+        None => {
+            let gap = if text.is_empty() || text.ends_with("\n\n") {
+                ""
+            } else if text.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            format!("{text}{gap}{section}")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +427,88 @@ mod tests {
             set_field("---\n---\nText\n", "id", "X-1"),
             "---\nid: X-1\n---\nText\n"
         );
+    }
+    const TICKET: &str = "---\nid: TM-zust\nstatus: doing\n---\nWhat we want.\n\n```markdown\n## Notes\n\n## Related\n```\n\n## Related\n\n- [[ticketmaster]]\n";
+
+    #[test]
+    fn a_note_entry_names_its_time_and_author() {
+        assert_eq!(
+            note_entry("2026-12-04 15:20", Some("claude-2"), "  Reproduced it.\n"),
+            "- 2026-12-04 15:20 claude-2: Reproduced it.\n"
+        );
+        assert_eq!(
+            note_entry("2026-12-04 15:20", None, "Alone."),
+            "- 2026-12-04 15:20: Alone.\n"
+        );
+        // Later lines stay inside the list item.
+        assert_eq!(
+            note_entry("T", Some("a"), "One.\n\nTwo.\n"),
+            "- T a: One.\n\n  Two.\n"
+        );
+    }
+
+    #[test]
+    fn the_first_note_makes_the_section_above_related() {
+        let one = add_note(TICKET, "- one\n", "## Related");
+        // The headings inside the code block are prose, not sections.
+        assert_eq!(
+            one,
+            TICKET.replace(
+                "```\n\n## Related",
+                "```\n\n## Notes\n\n- one\n\n## Related"
+            )
+        );
+    }
+
+    #[test]
+    fn later_notes_append_in_order() {
+        let one = add_note(TICKET, "- one\n", "## Related");
+        let two = add_note(&one, "- two\n", "## Related");
+        assert!(two.contains("## Notes\n\n- one\n- two\n\n## Related\n\n- [[ticketmaster]]\n"));
+        // A section with an empty line before Related, and one at the end.
+        let end = "Text.\n\n## Notes\n\n- one\n";
+        assert_eq!(
+            add_note(end, "- two\n", "## Related"),
+            "Text.\n\n## Notes\n\n- one\n- two\n"
+        );
+        let bare = "Text.\n\n## Notes\n";
+        assert_eq!(
+            add_note(bare, "- one\n", ""),
+            "Text.\n\n## Notes\n\n- one\n"
+        );
+        let unterminated = "## Notes\n\n- one";
+        assert_eq!(
+            add_note(unterminated, "- two\n", ""),
+            "## Notes\n\n- one\n- two\n"
+        );
+    }
+
+    #[test]
+    fn a_ticket_with_no_footer_gets_the_section_at_the_end() {
+        let text = "---\nid: X-1\n---\nJust prose.\n";
+        assert_eq!(
+            add_note(text, "- one\n", "## Related"),
+            "---\nid: X-1\n---\nJust prose.\n\n## Notes\n\n- one\n"
+        );
+        assert_eq!(
+            add_note("Prose", "- one\n", ""),
+            "Prose\n\n## Notes\n\n- one\n"
+        );
+        assert_eq!(
+            add_note("---\nid: X-1\n---\n", "- one\n", "## Related"),
+            "---\nid: X-1\n---\n\n## Notes\n\n- one\n"
+        );
+    }
+
+    #[test]
+    fn a_note_leaves_the_rest_of_the_text_alone() {
+        let text = "---\nid: X-1\n---\nProse  with odd   spacing\r\n\n## Related\n\n- [[a]]\n\n## Later\n\ntail";
+        let noted = add_note(text, "- one\n", "## Related");
+        let section = "## Notes\n\n- one\n\n";
+        let at = text.find("## Related").unwrap();
+        assert_eq!(noted, format!("{}{section}{}", &text[..at], &text[at..]));
+        // A Notes section in the front matter's place is not the section.
+        let front = "---\nsummary: x\n---\nBody\n";
+        assert!(add_note(front, "- one\n", "").ends_with("Body\n\n## Notes\n\n- one\n"));
     }
 }

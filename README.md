@@ -9,6 +9,7 @@ tk new "Title" --kind bug --body "What is wrong."
 tk list
 tk set DCV-kqzv status=doing
 tk show kq                      # a unique prefix of the letters works too
+tk note DCV-kqzv --as claude-2 "Found it in note.rs"   # or --body-file -, TK_AS
 tk doctor
 tk skill                        # instructions for agents
 ```

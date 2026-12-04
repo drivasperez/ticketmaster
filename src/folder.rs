@@ -370,6 +370,41 @@ impl Folder {
         })
     }
 
+    /// Adds a timestamped note to a ticket's `## Notes` section, making the
+    /// section above the footer's heading if it's missing. Only that section
+    /// changes.
+    pub fn note(
+        &self,
+        reference: &str,
+        author: Option<&str>,
+        text: &str,
+        stamp: &str,
+    ) -> anyhow::Result<Ticket> {
+        if text.trim().is_empty() {
+            bail!("the note is empty");
+        }
+        let _lock = Lock::take(&self.dir)?;
+        let ticket = self.find(reference)?;
+        let before = fs::read_to_string(&ticket.path)?;
+        let entry = note::note_entry(stamp, author, text);
+        let after = note::add_note(&before, &entry, &self.footer_heading());
+        fs::write(&ticket.path, &after)?;
+        Ok(ticket)
+    }
+
+    /// The first line of the folder's footer when it's a heading, such as
+    /// `## Related`, which is also what a footer-less folder assumes.
+    fn footer_heading(&self) -> String {
+        self.config
+            .footer
+            .as_deref()
+            .and_then(|f| f.lines().find(|l| !l.trim().is_empty()))
+            .filter(|l| l.starts_with('#'))
+            .unwrap_or("## Related")
+            .trim()
+            .to_owned()
+    }
+
     /// Everything wrong in the folder.
     pub fn problems(&self) -> anyhow::Result<Vec<Problem>> {
         let (tickets, strays) = self.scan()?;
@@ -620,6 +655,13 @@ fn strip_name<'a>(stem: &'a str, prefix: &str) -> &'a str {
 
 fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// The local time to the minute, as notes are stamped.
+pub fn note_stamp() -> String {
+    jiff::ZonedDateTime::now()
+        .strftime("%Y-%m-%d %H:%M")
+        .to_string()
 }
 
 fn now() -> String {
@@ -1075,5 +1117,35 @@ mod tests {
             .create(&new("X", "bug"), &mut draws(&["kqzv"]))
             .unwrap();
         assert!(!lock.exists());
+    }
+    #[test]
+    fn notes_go_above_the_footer_and_append_in_order() {
+        let (_d, folder) = folder();
+        let t = folder
+            .create(
+                &NewTicket {
+                    body: "Prose.\n",
+                    ..new("Noted", "bug")
+                },
+                &mut draws(&["kqzv"]),
+            )
+            .unwrap();
+        let before = fs::read_to_string(&t.path).unwrap();
+        folder
+            .note("kqzv", Some("claude-2"), "Found it.", "2026-12-04 15:20")
+            .unwrap();
+        folder
+            .note("DCV-kqzv", None, "Fixed in note.rs.\n", "2026-12-04 15:25")
+            .unwrap();
+        let after = fs::read_to_string(&t.path).unwrap();
+        assert_eq!(
+            after,
+            before.replace(
+                "## Related",
+                "## Notes\n\n- 2026-12-04 15:20 claude-2: Found it.\n- 2026-12-04 15:25: Fixed in note.rs.\n\n## Related"
+            )
+        );
+        assert!(folder.note("kqzv", None, "  \n", "T").is_err());
+        assert!(!folder.dir.join(LOCK).exists());
     }
 }
