@@ -13,17 +13,22 @@ live; don't guess.
 ## Commands
 
 ```sh
-tk list                         # open tickets; --all, --status S, --kind K, --json
+tk list                         # open tickets; --all, --status S, --kind K, --priority P, --json
 tk show DCV-kqzv                # print a ticket (any case; `kqzv`, or a unique prefix like `kq`, works too)
 tk new "Title" --kind bug --body-file - <<'MD'
 What is wrong, why it matters, and how we'll know it's fixed.
 MD
-tk set DCV-kqzv status=doing    # any front-matter field; status and kind are checked
+tk set DCV-kqzv status=doing    # any front-matter field; status, kind and priority are checked
 tk note DCV-kqzv --as claude-2 "Reproduced it; the lock fixes it."
                                 # or --body-file -; TK_AS sets the author
 tk doctor                       # report duplicate ids, notes with no id, bad statuses, broken links
-tk config                       # the folder's prefix, statuses and kinds
+tk config                       # the folder's prefix, statuses, kinds and priorities
 ```
+
+A folder may list `priorities` in its config, most important first. There,
+`tk new --priority P` and `tk set DCV-kqzv priority=P` take one of them, new
+tickets get `new_priority` when none is given, and lists sort by status, then
+priority, then age. A folder without priorities refuses them.
 
 `tk new` prints the new ticket's name and path. Name tickets by that name
 in prose, commits and views, such as `DCV-kqzv`. Names never change, so

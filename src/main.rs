@@ -35,6 +35,9 @@ enum Command {
         /// Only tickets of this kind (repeatable)
         #[arg(long)]
         kind: Vec<String>,
+        /// Only tickets with this priority (repeatable)
+        #[arg(long)]
+        priority: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -53,6 +56,9 @@ enum Command {
         /// Default: the folder's new_status
         #[arg(long)]
         status: Option<String>,
+        /// Default: the folder's new_priority, if it has priorities
+        #[arg(long)]
+        priority: Option<String>,
         /// A tag to add beside the folder's own (repeatable)
         #[arg(long)]
         tag: Vec<String>,
@@ -172,9 +178,13 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             all,
             status,
             kind,
+            priority,
             json,
         } => {
             let folder = open()?;
+            for p in &priority {
+                folder.config.check_priority(p)?;
+            }
             let scope = if all || !status.is_empty() {
                 Scope::All
             } else {
@@ -187,6 +197,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     status.is_empty() || t.status.as_ref().is_some_and(|s| status.contains(s))
                 })
                 .filter(|t| kind.is_empty() || t.kind.as_ref().is_some_and(|k| kind.contains(k)))
+                .filter(|t| {
+                    priority.is_empty() || t.priority.as_ref().is_some_and(|p| priority.contains(p))
+                })
                 .collect();
             let shorts = Shorts::of(&folder)?;
             if json {
@@ -196,7 +209,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 println!("{}", serde_json::to_string_pretty(&tickets)?);
             } else {
-                print_table(&tickets, &shorts, Color::detect());
+                print_table(&tickets, &folder.config, &shorts, Color::detect());
             }
         }
         Command::Show { ticket, json } => {
@@ -220,6 +233,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             title,
             kind,
             status,
+            priority,
             tag,
             body,
             body_file,
@@ -242,6 +256,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     title: &title,
                     kind: &kind,
                     status: status.as_deref(),
+                    priority: priority.as_deref(),
                     tags: &tag,
                     body: &body,
                 },
@@ -363,20 +378,83 @@ fn read_body_file(path: &Path) -> anyhow::Result<String> {
     std::fs::read_to_string(path).with_context(|| format!("can't read {}", path.display()))
 }
 
-fn print_table(tickets: &[Ticket], shorts: &Shorts, color: Color) {
+fn print_table(tickets: &[Ticket], config: &Config, shorts: &Shorts, color: Color) {
+    print!("{}", table(tickets, config, shorts, color));
+}
+
+/// The rows `tk list` prints. A folder with priorities gets a column for
+/// them after the status.
+fn table(tickets: &[Ticket], config: &Config, shorts: &Shorts, color: Color) -> String {
     let w = |f: &dyn Fn(&Ticket) -> usize| tickets.iter().map(f).max().unwrap_or(0);
     let id_w = w(&|t| t.id.len());
     let status_w = w(&|t| t.status.as_deref().unwrap_or("-").len());
     let kind_w = w(&|t| t.kind.as_deref().unwrap_or("-").len());
+    let priority_w = w(&|t| t.priority.as_deref().unwrap_or("-").len());
+    let mut out = String::new();
     for t in tickets {
+        let priority = if config.priorities.is_empty() {
+            String::new()
+        } else {
+            format!("{:priority_w$}  ", t.priority.as_deref().unwrap_or("-"))
+        };
         // Pad by the name's own width; colour codes take no room.
         let pad = " ".repeat(id_w - t.id.len());
-        println!(
-            "{}{pad}  {:status_w$}  {:kind_w$}  {}",
+        out.push_str(&format!(
+            "{}{pad}  {:status_w$}  {priority}{:kind_w$}  {}\n",
             shorts.paint(&t.id, color),
             t.status.as_deref().unwrap_or("-"),
             t.kind.as_deref().unwrap_or("-"),
             t.title
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tickets DCV-kkkk at p0 and DCV-llll with no priority, read back
+    /// from a temporary folder.
+    fn tickets() -> Vec<Ticket> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::starter("DCV");
+        config.priorities = vec!["p0".into(), "p1".into()];
+        std::fs::write(
+            dir.path().join(config::FILE),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        let folder = Folder::open(dir.path()).unwrap();
+        for (name, priority) in [("kkkk", Some("p0")), ("llll", None)] {
+            let new = NewTicket {
+                title: "Title",
+                kind: "bug",
+                status: None,
+                priority,
+                tags: &[],
+                body: "",
+            };
+            folder.create(&new, &mut || name.to_owned()).unwrap();
+        }
+        folder.list(Scope::All).unwrap()
+    }
+
+    #[test]
+    fn the_table_shows_priorities_only_where_the_folder_has_them() {
+        let tickets = tickets();
+        let shorts = Shorts::new("DCV", &tickets);
+        let table =
+            |tickets: &[Ticket], config: &Config| table(tickets, config, &shorts, Color::Off);
+        let mut config = Config::starter("DCV");
+        assert_eq!(
+            table(&tickets, &config),
+            "DCV-kkkk  todo  bug  Title\nDCV-llll  todo  bug  Title\n"
+        );
+        config.priorities = vec!["p0".into(), "p1".into()];
+        assert_eq!(
+            table(&tickets, &config),
+            "DCV-kkkk  todo  p0  bug  Title\nDCV-llll  todo  -   bug  Title\n"
         );
     }
 }

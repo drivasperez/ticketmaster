@@ -43,6 +43,10 @@ enum Mode {
     SetStatus {
         pick: usize,
     },
+    /// Picking the selected ticket's priority.
+    SetPriority {
+        pick: usize,
+    },
     Help,
 }
 
@@ -240,6 +244,38 @@ impl App {
         self.mode = Mode::SetStatus { pick };
     }
 
+    /// Opens the priority picker on the selected ticket's priority, in a
+    /// folder that has priorities.
+    fn pick_priority(&mut self) {
+        let Some(t) = self.selected() else { return };
+        let priorities = &self.folder.config.priorities;
+        if priorities.is_empty() {
+            self.message = Some("this folder has no priorities".into());
+            return;
+        }
+        let pick = t
+            .priority
+            .as_ref()
+            .and_then(|p| priorities.iter().position(|x| x == p))
+            .unwrap_or(0);
+        self.mode = Mode::SetPriority { pick };
+    }
+
+    /// Sets the selected ticket's priority.
+    fn set_priority(&mut self, next: String) -> anyhow::Result<()> {
+        let Some(t) = self.selected() else {
+            return Ok(());
+        };
+        let id = t.id.clone();
+        if t.priority.as_deref() == Some(next.as_str()) {
+            self.message = Some(format!("{id} is already {next}"));
+            return Ok(());
+        }
+        self.folder.set(&id, &[("priority".into(), next.clone())])?;
+        self.message = Some(format!("{id} is {next}"));
+        self.reload()
+    }
+
     /// Takes back the last status change made here, unless the ticket has
     /// changed status since, and selects the ticket.
     fn undo(&mut self) -> anyhow::Result<()> {
@@ -408,6 +444,7 @@ impl App {
                                 title: &title,
                                 kind: &kind,
                                 status: None,
+                                priority: None,
                                 tags: &[],
                                 body: "",
                             },
@@ -454,6 +491,35 @@ impl App {
                 self.set_status(chosen)?;
                 return Ok(Action::None);
             }
+            Mode::SetPriority { pick } => {
+                let priorities = &self.folder.config.priorities;
+                let n = priorities.len();
+                let chosen = match key.code {
+                    KeyCode::Esc => {
+                        self.mode = Mode::Normal;
+                        return Ok(Action::None);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *pick = (*pick + 1) % n;
+                        return Ok(Action::None);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *pick = (*pick + n - 1) % n;
+                        return Ok(Action::None);
+                    }
+                    KeyCode::Enter => priorities[*pick].clone(),
+                    KeyCode::Char(c) => match c.to_digit(10) {
+                        Some(d) if (1..=n as u32).contains(&d) => {
+                            priorities[d as usize - 1].clone()
+                        }
+                        _ => return Ok(Action::None),
+                    },
+                    _ => return Ok(Action::None),
+                };
+                self.mode = Mode::Normal;
+                self.set_priority(chosen)?;
+                return Ok(Action::None);
+            }
             Mode::Normal => {}
         }
         match key.code {
@@ -475,6 +541,7 @@ impl App {
             KeyCode::Char('f') => self.cycle_filter(),
             KeyCode::Char('t') => self.cycle_kind(),
             KeyCode::Char('s') => self.pick_status(),
+            KeyCode::Char('p') => self.pick_priority(),
             KeyCode::Char(']') => self.cycle_status(1)?,
             KeyCode::Char('[') => self.cycle_status(-1)?,
             KeyCode::Char('u') => self.undo()?,
@@ -609,6 +676,30 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 &mut state,
             );
         }
+        Mode::SetPriority { pick } => {
+            let priorities = &app.folder.config.priorities;
+            let area = popup(frame.area(), 30, priorities.len() as u16 + 2);
+            frame.render_widget(Clear, area);
+            let items: Vec<ListItem> = priorities
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    ListItem::new(Line::from(vec![
+                        Span::raw(format!("{} ", i + 1)).dark_gray(),
+                        Span::raw(p.clone()),
+                    ]))
+                })
+                .collect();
+            let mut state = ListState::default().with_selected(Some(*pick));
+            let id = app.selected().map(|t| t.id.clone()).unwrap_or_default();
+            frame.render_stateful_widget(
+                List::new(items)
+                    .highlight_style(Style::new().reversed())
+                    .block(Block::bordered().title(format!(" Priority of {id} "))),
+                area,
+                &mut state,
+            );
+        }
         Mode::Normal | Mode::Search => {}
     }
 }
@@ -626,8 +717,19 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
         .map(|&i| app.tickets[i].status.as_deref().unwrap_or("-").len())
         .max()
         .unwrap_or(0);
-    // Room for the title: the width less the name, status, spaces and border.
-    let room = (area.width as usize).saturating_sub(id_w + status_w + 3);
+    // A folder with priorities shows them after the status.
+    let priority_w = if app.folder.config.priorities.is_empty() {
+        0
+    } else {
+        app.shown
+            .iter()
+            .map(|&i| app.tickets[i].priority.as_deref().unwrap_or("-").len() + 1)
+            .max()
+            .unwrap_or(0)
+    };
+    // Room for the title: the width less the name, status, priority,
+    // spaces and border.
+    let room = (area.width as usize).saturating_sub(id_w + status_w + priority_w + 3);
     let items: Vec<ListItem> = app
         .shown
         .iter()
@@ -641,6 +743,16 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
                     format!("{:status_w$} ", status.unwrap_or("-")),
                     status_style(app, status),
                 ),
+                Span::raw(if priority_w == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "{:w$} ",
+                        t.priority.as_deref().unwrap_or("-"),
+                        w = priority_w - 1
+                    )
+                })
+                .dark_gray(),
                 Span::raw(ellipsis(&t.title, room)),
             ]);
             ListItem::new(Line::from(spans))
@@ -695,6 +807,13 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect) {
                 status_style(app, t.status.as_deref()),
             ),
             Span::raw(" · ").dark_gray(),
+            Span::raw(
+                t.priority
+                    .as_deref()
+                    .filter(|_| !app.folder.config.priorities.is_empty())
+                    .map(|p| format!("{p} · "))
+                    .unwrap_or_default(),
+            ),
             Span::raw(t.kind.clone().unwrap_or("no kind".into())),
             Span::raw(
                 t.created
@@ -820,6 +939,7 @@ fn draw_help(frame: &mut Frame) {
         ("t", "filter by kind"),
         ("s", "pick a status (1–9 or Enter)"),
         ("] [", "next or previous status"),
+        ("p", "pick a priority (1–9 or Enter)"),
         ("u", "undo the last status change"),
         ("n", "new ticket"),
         ("e Enter", "edit in $EDITOR"),
@@ -1172,6 +1292,49 @@ mod tests {
         assert_eq!(
             app.folder.find("kkkk").unwrap().status.as_deref(),
             Some("todo")
+        );
+    }
+
+    #[test]
+    fn p_picks_a_priority_where_the_folder_has_them() {
+        let (_d, mut app) = app();
+        press(&mut app, "p");
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(screen(&mut app).contains("this folder has no priorities"));
+
+        app.folder.config.priorities = ["p0", "p1", "p2"].map(String::from).to_vec();
+        app.folder
+            .set("llll", &[("priority".into(), "p0".into())])
+            .unwrap();
+        app.reload().unwrap();
+        // The list shows each ticket's priority after its status.
+        let s = screen(&mut app);
+        assert!(s.contains("DCV-kkkk todo  -  Alpha"), "{s}");
+        assert!(s.contains("DCV-llll doing p0 Beta"), "{s}");
+        press(&mut app, "p");
+        let s = screen(&mut app);
+        assert!(s.contains("Priority of DCV-kkkk"), "{s}");
+        assert!(s.contains("3 p2"), "{s}");
+        press(&mut app, "\x1b");
+        assert_eq!(app.folder.find("kkkk").unwrap().priority, None);
+        press(&mut app, "pj\n");
+        assert_eq!(
+            app.folder.find("kkkk").unwrap().priority.as_deref(),
+            Some("p1")
+        );
+        press(&mut app, "p3");
+        assert_eq!(
+            app.folder.find("kkkk").unwrap().priority.as_deref(),
+            Some("p2")
+        );
+        let s = screen(&mut app);
+        assert!(s.contains("DCV-kkkk · todo · p2 · bug"), "{s}");
+        // The note's prose and other fields are untouched.
+        let text = fs::read_to_string(&app.folder.find("kkkk").unwrap().path).unwrap();
+        assert!(
+            text.contains(
+                "kind: bug\ncreated: 2026-12-01T00:00:00Z\npriority: p2\n---\nAbout alpha."
+            )
         );
     }
 

@@ -20,6 +20,9 @@ pub struct Ticket {
     pub title: String,
     pub status: Option<String>,
     pub kind: Option<String>,
+    /// Its priority, in a folder that has priorities.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
     /// When it was created, as written in front matter.
     pub created: Option<String>,
     pub path: PathBuf,
@@ -41,6 +44,8 @@ pub struct NewTicket<'a> {
     pub title: &'a str,
     pub kind: &'a str,
     pub status: Option<&'a str>,
+    /// Default: the folder's new_priority, if it has one.
+    pub priority: Option<&'a str>,
     pub tags: &'a [String],
     pub body: &'a str,
 }
@@ -83,6 +88,10 @@ pub enum Problem {
         path: PathBuf,
         kind: String,
     },
+    UnknownPriority {
+        path: PathBuf,
+        priority: String,
+    },
     /// A `[[link]]` names a ticket no note in the folder has.
     BrokenLink {
         path: PathBuf,
@@ -111,6 +120,13 @@ impl std::fmt::Display for Problem {
             Problem::NoStatus { path } => write!(f, "{}: no status", name(path)),
             Problem::UnknownKind { path, kind } => {
                 write!(f, "{}: kind {kind:?} isn't in the config", name(path))
+            }
+            Problem::UnknownPriority { path, priority } => {
+                write!(
+                    f,
+                    "{}: priority {priority:?} isn't in the config",
+                    name(path)
+                )
             }
             Problem::BrokenLink { path, target } => {
                 write!(f, "{}: [[{target}]] names no ticket here", name(path))
@@ -183,8 +199,8 @@ impl Folder {
         Ok((tickets, strays))
     }
 
-    /// Tickets in list order: by status as the config orders them, then
-    /// oldest first.
+    /// Tickets in list order: by status as the config orders them, then by
+    /// priority, most important first, then oldest first.
     pub fn list(&self, scope: Scope) -> anyhow::Result<Vec<Ticket>> {
         let (mut tickets, _) = self.scan()?;
         if scope == Scope::Open {
@@ -194,6 +210,7 @@ impl Folder {
             let key = |t: &Ticket| {
                 (
                     self.config.status_rank(t.status.as_deref()),
+                    self.config.priority_rank(t.priority.as_deref()),
                     t.created.clone(),
                 )
             };
@@ -251,6 +268,10 @@ impl Folder {
         self.config.check_kind(new.kind)?;
         let status = new.status.unwrap_or(&self.config.new_status);
         self.config.check_status(status)?;
+        let priority = new.priority.or(self.config.new_priority.as_deref());
+        if let Some(p) = priority {
+            self.config.check_priority(p)?;
+        }
         let title = id::file_title(new.title);
         if title.is_empty() {
             bail!("the title is empty");
@@ -268,6 +289,9 @@ impl Folder {
         text.push_str(&format!("id: {name}\n"));
         text.push_str(&format!("status: {}\n", note::quote(status)));
         text.push_str(&format!("kind: {}\n", note::quote(new.kind)));
+        if let Some(p) = priority {
+            text.push_str(&format!("priority: {}\n", note::quote(p)));
+        }
         text.push_str(&format!("created: {}\n", now()));
         if !tags.is_empty() {
             text.push_str("tags:\n");
@@ -341,6 +365,7 @@ impl Folder {
             match key.as_str() {
                 "status" => self.config.check_status(value)?,
                 "kind" => self.config.check_kind(value)?,
+                "priority" => self.config.check_priority(value)?,
                 "id" => bail!("a ticket's id doesn't change; `tk doctor --fix` renames duplicates"),
                 "created" => bail!("created records when the ticket was made"),
                 "tags" => {
@@ -448,6 +473,16 @@ impl Folder {
                 problems.push(Problem::UnknownKind {
                     path: t.path.clone(),
                     kind: k.clone(),
+                });
+            }
+            // A folder without priorities leaves the field alone.
+            if let Some(p) = &t.priority
+                && !self.config.priorities.is_empty()
+                && self.config.check_priority(p).is_err()
+            {
+                problems.push(Problem::UnknownPriority {
+                    path: t.path.clone(),
+                    priority: p.clone(),
                 });
             }
         }
@@ -631,6 +666,7 @@ pub fn read_ticket(path: &Path, text: &str) -> Option<Ticket> {
         title,
         status: note::field(text, "status"),
         kind: note::field(text, "kind"),
+        priority: note::field(text, "priority"),
         created: note::field(text, "created"),
         path: path.to_owned(),
     })
@@ -749,6 +785,7 @@ mod tests {
             title,
             kind,
             status: None,
+            priority: None,
             tags: &[],
             body: "",
         }
@@ -764,6 +801,7 @@ mod tests {
                     title: "Fix: the thing/other",
                     kind: "bug",
                     status: None,
+                    priority: None,
                     tags: &tags,
                     body: "It breaks.\n",
                 },
@@ -999,6 +1037,176 @@ mod tests {
             .collect();
         assert_eq!(open, ["B", "C"]);
         assert_eq!(folder.list(Scope::All).unwrap().len(), 3);
+    }
+
+    /// A folder with priorities p0 to p3, new tickets getting p2.
+    fn folder_with_priorities() -> (tempfile::TempDir, Folder) {
+        let (d, mut folder) = folder();
+        folder.config.priorities = ["p0", "p1", "p2", "p3"].map(String::from).to_vec();
+        folder.config.new_priority = Some("p2".into());
+        (d, folder)
+    }
+
+    #[test]
+    fn a_new_ticket_gets_the_priority_given_or_the_folders_default() {
+        let (_d, folder) = folder_with_priorities();
+        let t = folder
+            .create(&new("A", "bug"), &mut draws(&["kkkk"]))
+            .unwrap();
+        assert_eq!(t.priority.as_deref(), Some("p2"));
+        let text = fs::read_to_string(&t.path).unwrap();
+        assert!(
+            text.contains("kind: bug\npriority: p2\ncreated: "),
+            "{text}"
+        );
+        let t = folder
+            .create(
+                &NewTicket {
+                    priority: Some("p0"),
+                    ..new("B", "bug")
+                },
+                &mut draws(&["llll"]),
+            )
+            .unwrap();
+        assert_eq!(t.priority.as_deref(), Some("p0"));
+    }
+
+    #[test]
+    fn an_unknown_priority_is_refused() {
+        let (_d, folder) = folder_with_priorities();
+        let err = folder
+            .create(
+                &NewTicket {
+                    priority: Some("urgent"),
+                    ..new("A", "bug")
+                },
+                &mut draws(&["kkkk"]),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("p0, p1, p2, p3"), "{err}");
+        let t = folder
+            .create(&new("A", "bug"), &mut draws(&["kkkk"]))
+            .unwrap();
+        let before = fs::read_to_string(&t.path).unwrap();
+        assert!(
+            folder
+                .set(&t.id, &[("priority".into(), "p9".into())])
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&t.path).unwrap(), before);
+        let set = folder
+            .set(&t.id, &[("priority".into(), "p1".into())])
+            .unwrap();
+        assert_eq!(set.changes[0].from.as_deref(), Some("p2"));
+        assert_eq!(set.ticket.priority.as_deref(), Some("p1"));
+        assert_eq!(
+            fs::read_to_string(&t.path).unwrap(),
+            before.replace("priority: p2", "priority: p1")
+        );
+
+        // A folder without priorities refuses them, and writes none.
+        let (_d2, plain) = self::folder();
+        assert!(
+            plain
+                .create(
+                    &NewTicket {
+                        priority: Some("p1"),
+                        ..new("A", "bug")
+                    },
+                    &mut draws(&["kkkk"]),
+                )
+                .is_err()
+        );
+        let t = plain
+            .create(&new("A", "bug"), &mut draws(&["kkkk"]))
+            .unwrap();
+        assert!(!fs::read_to_string(&t.path).unwrap().contains("priority"));
+        assert!(
+            plain
+                .set(&t.id, &[("priority".into(), "p1".into())])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn lists_sort_by_status_then_priority_then_age() {
+        let (_d, folder) = folder_with_priorities();
+        for (name, title, priority) in [
+            ("kkkk", "Old p2", None),
+            ("llll", "New p0", Some("p0")),
+            ("mmmm", "Doing p3", Some("p3")),
+            ("nnnn", "Mid p1", Some("p1")),
+        ] {
+            folder
+                .create(
+                    &NewTicket {
+                        priority,
+                        ..new(title, "bug")
+                    },
+                    &mut draws(&[name]),
+                )
+                .unwrap();
+        }
+        folder
+            .set("mmmm", &[("status".into(), "doing".into())])
+            .unwrap();
+        // One with no priority goes after those with one.
+        fs::write(
+            folder.dir.join("DCV-oooo None.md"),
+            "---\nid: DCV-oooo\nstatus: todo\ncreated: 2000-01-01T00:00:00Z\n---\n",
+        )
+        .unwrap();
+        let titles: Vec<_> = folder
+            .list(Scope::All)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.title)
+            .collect();
+        assert_eq!(titles, ["New p0", "Mid p1", "Old p2", "None", "Doing p3"]);
+    }
+
+    #[test]
+    fn a_folder_without_priorities_sorts_by_status_then_age() {
+        let (_d, folder) = folder();
+        // Priority fields written by hand don't change the order there.
+        fs::write(
+            folder.dir.join("DCV-kkkk Old.md"),
+            "---\nid: DCV-kkkk\nstatus: todo\npriority: p3\ncreated: 2026-01-01T00:00:00Z\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            folder.dir.join("DCV-llll New.md"),
+            "---\nid: DCV-llll\nstatus: todo\npriority: p0\ncreated: 2026-02-01T00:00:00Z\n---\n",
+        )
+        .unwrap();
+        let titles: Vec<_> = folder
+            .list(Scope::All)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.title)
+            .collect();
+        assert_eq!(titles, ["Old", "New"]);
+        assert!(folder.problems().unwrap().is_empty());
+    }
+
+    #[test]
+    fn doctor_finds_an_unknown_priority() {
+        let (_d, folder) = folder_with_priorities();
+        fs::write(
+            folder.dir.join("DCV-kkkk Old.md"),
+            "---\nid: DCV-kkkk\nstatus: todo\npriority: urgent\n---\n",
+        )
+        .unwrap();
+        let shown: Vec<String> = folder
+            .problems()
+            .unwrap()
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        assert_eq!(
+            shown,
+            ["DCV-kkkk Old.md: priority \"urgent\" isn't in the config"]
+        );
     }
 
     #[test]

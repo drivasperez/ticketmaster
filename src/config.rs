@@ -28,6 +28,13 @@ pub struct Config {
     /// Text put at the end of every new ticket, such as a Related section.
     #[serde(default)]
     pub footer: Option<String>,
+    /// The priorities a ticket may have, most important first. A folder
+    /// without any doesn't use priorities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub priorities: Vec<String>,
+    /// The priority a new ticket gets when none is given; none if unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_priority: Option<String>,
 }
 
 fn default_closed() -> Vec<String> {
@@ -47,6 +54,8 @@ impl Config {
             kinds: ["bug", "feature", "design"].map(String::from).to_vec(),
             tags: vec![],
             footer: None,
+            priorities: vec![],
+            new_priority: None,
         }
     }
 
@@ -75,6 +84,11 @@ impl Config {
         if self.kinds.is_empty() {
             bail!("there must be at least one kind");
         }
+        if let Some(p) = &self.new_priority
+            && !self.priorities.contains(p)
+        {
+            bail!("new_priority {p:?} isn't one of the priorities");
+        }
         Ok(())
     }
 
@@ -96,6 +110,30 @@ impl Config {
             );
         }
         Ok(())
+    }
+
+    pub fn check_priority(&self, priority: &str) -> anyhow::Result<()> {
+        if self.priorities.is_empty() {
+            bail!(
+                "this folder has no priorities; add `priorities = [...]` to its .tk.toml to use them"
+            );
+        }
+        if !self.priorities.iter().any(|p| p == priority) {
+            bail!(
+                "{priority:?} isn't a priority here. Use one of: {}",
+                self.priorities.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// Where a priority sorts: most important first, and unknown and
+    /// missing ones last. Every ticket ranks the same in a folder without
+    /// priorities.
+    pub fn priority_rank(&self, priority: Option<&str>) -> usize {
+        priority
+            .and_then(|p| self.priorities.iter().position(|x| x == p))
+            .unwrap_or(self.priorities.len())
     }
 
     pub fn is_closed(&self, status: Option<&str>) -> bool {
@@ -226,6 +264,38 @@ mod tests {
         .unwrap();
         let err = format!("{:#}", Config::read(dir.path()).unwrap_err());
         assert!(err.contains("new_status \"open\""), "{err}");
+    }
+
+    #[test]
+    fn priorities_are_optional_and_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = "prefix = \"DCV\"\nstatuses = [\"todo\", \"done\"]\nnew_status = \"todo\"\nkinds = [\"bug\"]\n";
+        std::fs::write(dir.path().join(FILE), base).unwrap();
+        let config = Config::read(dir.path()).unwrap();
+        assert!(config.priorities.is_empty());
+        assert!(config.check_priority("p1").is_err());
+        assert_eq!(config.priority_rank(Some("p1")), config.priority_rank(None));
+        assert!(!toml::to_string(&config).unwrap().contains("priorit"));
+
+        std::fs::write(
+            dir.path().join(FILE),
+            format!("{base}priorities = [\"p0\", \"p1\", \"p2\"]\nnew_priority = \"p2\"\n"),
+        )
+        .unwrap();
+        let config = Config::read(dir.path()).unwrap();
+        assert!(config.check_priority("p0").is_ok());
+        let err = config.check_priority("urgent").unwrap_err().to_string();
+        assert!(err.contains("p0, p1, p2"), "{err}");
+        assert!(config.priority_rank(Some("p0")) < config.priority_rank(Some("p2")));
+        assert!(config.priority_rank(Some("p2")) < config.priority_rank(None));
+
+        std::fs::write(
+            dir.path().join(FILE),
+            format!("{base}priorities = [\"p0\"]\nnew_priority = \"p9\"\n"),
+        )
+        .unwrap();
+        let err = format!("{:#}", Config::read(dir.path()).unwrap_err());
+        assert!(err.contains("new_priority \"p9\""), "{err}");
     }
 
     #[test]
