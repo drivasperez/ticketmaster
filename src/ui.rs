@@ -1749,6 +1749,15 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, widths: &RowWidths, r
                     span.style = span.style.fg(Color::DarkGray);
                 }
             }
+            // The selected row is drawn reversed, which swaps each span's
+            // colours: coloured spans would turn into blocks of their own.
+            // Plain colours make the bar even; bold (the letters to type)
+            // stays.
+            if app.list.selected() == Some(row) {
+                for span in &mut spans {
+                    span.style = Style::new().add_modifier(span.style.add_modifier);
+                }
+            }
             ListItem::new(Line::from(spans))
         })
         .collect();
@@ -3691,6 +3700,28 @@ mod tests {
         for x in 1..4 {
             assert_eq!(buffer[(x, 2)].fg, Color::DarkGray);
         }
+    }
+
+    #[test]
+    fn the_selected_row_is_one_even_bar() {
+        let (_d, mut app) = app();
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        // The second row is the selected DCV-kkkk. Its letters to type are
+        // magenta on any other row; reversed, that was a magenta block.
+        let row: String = (0..5).map(|x| buffer[(x, 1)].symbol()).collect();
+        assert_eq!(row, "kkkk ");
+        for x in 0..20 {
+            let cell = &buffer[(x, 1)];
+            assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset), "x {x}");
+            assert!(cell.modifier.contains(ratatui::style::Modifier::REVERSED));
+        }
+        assert!(
+            buffer[(0, 1)]
+                .modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        );
     }
 
     #[test]
