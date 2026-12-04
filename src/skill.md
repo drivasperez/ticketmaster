@@ -23,7 +23,16 @@ tk set DCV-kqzv status=doing    # any front-matter field; status, kind and prior
 tk set DCV-lmxt parent=DCV-kqzv # make it part of another ticket; `parent=` takes it away
 tk note DCV-kqzv --as claude-2 "Reproduced it; the lock fixes it."
                                 # or --body-file -; TK_AS sets the author
-tk doctor                       # report duplicate ids, notes with no id, bad statuses, broken links
+tk ready                        # open tickets nobody has claimed and nothing open blocks; --json
+tk claims                       # who holds which open ticket, since when, and their last note
+tk claim DCV-kqzv --as claude-2 # take it before starting (or TK_AS); fails if someone else holds it
+tk release DCV-kqzv             # let go of one you stop working on; status goes back to new
+tk list --mine --as claude-2    # the tickets assigned to you
+tk block DCV-lmxt DCV-kqzv      # DCV-kqzv must close before DCV-lmxt can start
+tk unblock DCV-lmxt DCV-kqzv
+tk blocked                      # open tickets waiting on an open blocker, and what they wait on
+tk doctor                       # report duplicate ids, notes with no id, bad statuses, broken links,
+                                # missing blockers, circles of blockers, and claims gone quiet
 tk config                       # the folder's prefix, statuses, kinds and priorities
 ```
 
@@ -49,6 +58,27 @@ ambiguous prefix fails and lists the candidates. Numbered names such as
 shortest prefix that works on a terminal, and `--json` gives it as `short`.
 Quote full names in prose, since a prefix stops being unique as tickets
 are added.
+
+## Picking up work
+
+Several agents may share a folder, so claim a ticket before you start on
+it, and pick from `tk ready` (or check `tk claims`) rather than from
+`tk list`: ready leaves out tickets someone has claimed and tickets still
+waiting on an open blocker. Set `TK_AS` to your name once per session.
+
+`tk claim` sets the status to the folder's claimed status (`doing` by
+default), `assignee` to your name and `claimed` to now. If it fails because
+someone else holds the ticket, pick another. Release a ticket you stop
+working on without finishing; when you finish, set its status to done and
+leave the assignee as the record of who did it.
+
+`tk doctor` reports a claim with no note for longer than `stale_claim` (24
+hours by default) as probably abandoned. Don't take one over unless the user
+asks; `tk claim --steal` does, and records in a note whom it was taken from.
+
+Blockers are a `blocked_by` list of links in front matter. Change them with
+`tk block` and `tk unblock`, not `tk set`. `tk show` lists a ticket's
+blockers and what it blocks.
 
 ## Conventions
 

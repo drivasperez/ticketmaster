@@ -13,6 +13,12 @@ tk note DCV-kqzv --as claude-2 "Found it in note.rs"   # or --body-file -, TK_AS
 tk set DCV-kqzv priority=p1     # if .tk.toml lists priorities
 tk new "Part of it" --kind feature --parent DCV-kqzv
 tk list --parent DCV-kqzv       # its children; tk show lists them too
+tk block DCV-lmxt DCV-kqzv      # DCV-kqzv must close first; tk unblock undoes it
+tk ready                        # open, unclaimed, and nothing open blocks it
+tk blocked                      # open tickets waiting on open blockers
+tk claim DCV-kqzv --as claude-2 # or TK_AS; fails if someone else holds it
+tk release DCV-kqzv
+tk claims                       # who holds what, since when, last note
 tk doctor
 tk skill                        # instructions for agents
 ```
@@ -44,4 +50,31 @@ does `tk new --no-template`.
 ```toml
 [templates]
 bug = "## Steps\n\n{body}\n\n## Expected\n\n## Actual\n"
+```
+
+Blockers live in front matter as a list of links, so Obsidian shows them:
+
+```yaml
+blocked_by:
+  - "[[DCV-kqzv Some ticket]]"
+```
+
+`tk block` and `tk unblock` edit the list, `tk show` lists a ticket's
+blockers and what it blocks, and `tk doctor` reports a blocker that names no
+ticket and blockers that go round in a circle. In `tk ui` a blocked ticket
+is dimmed and its detail pane names its blockers.
+
+`tk claim ID --as NAME` (or `TK_AS`) sets the status to `claimed_status`,
+`assignee: NAME` and `claimed: TIMESTAMP`, under the folder's lock, and fails
+if someone else holds the open ticket. `tk release` clears both and puts the
+status back to `new_status`; closing a ticket keeps its assignee as a record.
+`tk claims` lists the claims with their last note, `tk list --mine` shows
+yours, and `a` in `tk ui` filters by assignee. `tk doctor` reports claims
+with no claim or note for longer than `stale_claim` as probably abandoned;
+`tk claim --steal` takes one over and notes whom from. Nothing is released
+automatically.
+
+```toml
+claimed_status = "doing"        # default: the first open status after new_status
+stale_claim = "24h"             # the default; "2d", "36h" and so on
 ```

@@ -142,6 +142,18 @@ pub fn set_list(text: &str, key: &str, items: &[String]) -> String {
     replace_key(text, key, &lines)
 }
 
+/// The text without `key`'s line (and any list under it). Everything else
+/// stays as it was; a note without the key comes back unchanged.
+pub fn remove_field(text: &str, key: &str) -> String {
+    let Some(p) = parts(text) else {
+        return text.to_owned();
+    };
+    match key_span(p.front, key) {
+        Some((start, end)) => format!("{}{}", &text[..p.start + start], &text[p.start + end..]),
+        None => text.to_owned(),
+    }
+}
+
 fn replace_key(text: &str, key: &str, lines: &str) -> String {
     let Some(p) = parts(text) else {
         return format!("---\n{lines}---\n{text}");
@@ -286,6 +298,20 @@ fn body_lines(text: &str) -> Vec<(usize, &str)> {
 fn heading_level(line: &str) -> Option<usize> {
     let hashes = line.chars().take_while(|&c| c == '#').count();
     (hashes > 0 && line[hashes..].starts_with([' ', '\n'])).then_some(hashes)
+}
+
+/// The last item under `## Notes`, without its `- `, such as
+/// `2026-12-04 15:20 claude-2: Found it.` Only its first line is given.
+pub fn last_note(text: &str) -> Option<String> {
+    let lines = body_lines(text);
+    let i = lines.iter().position(|(_, l)| l.trim_end() == NOTES)?;
+    lines[i + 1..]
+        .iter()
+        .map(|(_, l)| *l)
+        .take_while(|l| heading_level(l).is_none_or(|level| level > 2))
+        .filter_map(|l| l.strip_prefix("- "))
+        .last()
+        .map(|l| l.trim_end().to_owned())
 }
 
 /// The text with `entry` added as the last item under `## Notes`. Without
@@ -510,5 +536,33 @@ mod tests {
         // A Notes section in the front matter's place is not the section.
         let front = "---\nsummary: x\n---\nBody\n";
         assert!(add_note(front, "- one\n", "").ends_with("Body\n\n## Notes\n\n- one\n"));
+    }
+
+    #[test]
+    fn removing_a_field_takes_only_its_lines() {
+        let gone = remove_field(NOTE, "tags");
+        assert_eq!(
+            gone,
+            NOTE.replace("tags:\n  - dcv/ticket\n  - ai-written\n", "")
+        );
+        assert_eq!(
+            remove_field(NOTE, "status"),
+            NOTE.replace("status: done\n", "")
+        );
+        assert_eq!(remove_field(NOTE, "missing"), NOTE);
+        assert_eq!(remove_field("No front\n", "id"), "No front\n");
+    }
+
+    #[test]
+    fn the_last_note_is_the_last_item_in_the_section() {
+        let one = add_note(TICKET, "- 2026-12-04 15:20 a: One.\n", "## Related");
+        let two = add_note(
+            &one,
+            "- 2026-12-04 15:25 b: Two.\n\n  More.\n",
+            "## Related",
+        );
+        assert_eq!(last_note(&two).as_deref(), Some("2026-12-04 15:25 b: Two."));
+        // The list under Related isn't a note, and nor is a code example.
+        assert_eq!(last_note(TICKET), None);
     }
 }

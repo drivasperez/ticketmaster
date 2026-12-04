@@ -41,7 +41,18 @@ pub struct Config {
     /// beside this config wins over an entry here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub templates: BTreeMap<String, String>,
+    /// The status `tk claim` gives a ticket. Default: the first status after
+    /// `new_status` that isn't closed, such as `doing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_status: Option<String>,
+    /// How long a claim may go without a note before `tk doctor` calls it
+    /// probably abandoned, such as `"24h"` (the default) or `"2d"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_claim: Option<String>,
 }
+
+/// How long a claim lasts without a note when the config doesn't say.
+pub const STALE_CLAIM: &str = "24h";
 
 fn default_closed() -> Vec<String> {
     vec!["done".into()]
@@ -63,7 +74,36 @@ impl Config {
             priorities: vec![],
             new_priority: None,
             templates: BTreeMap::new(),
+            claimed_status: None,
+            stale_claim: None,
         }
+    }
+
+    /// The status a claimed ticket gets: `claimed_status`, or else the first
+    /// open status after `new_status`, or `new_status` if there is none.
+    pub fn claimed_status(&self) -> &str {
+        if let Some(s) = &self.claimed_status {
+            return s;
+        }
+        let after = self
+            .statuses
+            .iter()
+            .position(|s| *s == self.new_status)
+            .map_or(0, |i| i + 1);
+        self.statuses[after.min(self.statuses.len())..]
+            .iter()
+            .find(|s| !self.is_closed(Some(s)))
+            .unwrap_or(&self.new_status)
+    }
+
+    /// How long a claim may go without a note before it looks abandoned.
+    pub fn stale_claim(&self) -> anyhow::Result<jiff::SignedDuration> {
+        let text = self.stale_claim.as_deref().unwrap_or(STALE_CLAIM);
+        let span: jiff::Span = text
+            .parse()
+            .with_context(|| format!("stale_claim {text:?} isn't a duration such as \"24h\""))?;
+        span.to_duration(jiff::SpanRelativeTo::days_are_24_hours())
+            .with_context(|| format!("stale_claim {text:?} isn't a duration such as \"24h\""))
     }
 
     pub fn read(dir: &Path) -> anyhow::Result<Config> {
@@ -99,6 +139,12 @@ impl Config {
         if let Some(k) = self.templates.keys().find(|k| !self.kinds.contains(k)) {
             bail!("there is a template for {k:?}, which isn't one of the kinds");
         }
+        if let Some(s) = &self.claimed_status
+            && (!self.statuses.contains(s) || self.is_closed(Some(s)))
+        {
+            bail!("claimed_status {s:?} isn't one of the open statuses");
+        }
+        self.stale_claim()?;
         Ok(())
     }
 
@@ -327,6 +373,36 @@ mod tests {
         .unwrap();
         let err = format!("{:#}", Config::read(dir.path()).unwrap_err());
         assert!(err.contains("template for \"design\""), "{err}");
+    }
+
+    #[test]
+    fn claims_take_the_first_open_status_after_new_and_a_stale_age() {
+        let mut config = Config::starter("DCV");
+        assert_eq!(config.claimed_status(), "doing");
+        assert_eq!(
+            config.stale_claim().unwrap(),
+            jiff::SignedDuration::from_hours(24)
+        );
+        config.statuses = vec!["todo".into(), "done".into()];
+        assert_eq!(config.claimed_status(), "todo");
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = "prefix = \"DCV\"\nstatuses = [\"todo\", \"active\", \"done\"]\nnew_status = \"todo\"\nkinds = [\"bug\"]\n";
+        std::fs::write(
+            dir.path().join(FILE),
+            format!("{base}claimed_status = \"active\"\nstale_claim = \"2d\"\n"),
+        )
+        .unwrap();
+        let config = Config::read(dir.path()).unwrap();
+        assert_eq!(config.claimed_status(), "active");
+        assert_eq!(
+            config.stale_claim().unwrap(),
+            jiff::SignedDuration::from_hours(48)
+        );
+        for bad in ["claimed_status = \"done\"", "stale_claim = \"soon\""] {
+            std::fs::write(dir.path().join(FILE), format!("{base}{bad}\n")).unwrap();
+            assert!(Config::read(dir.path()).is_err(), "{bad}");
+        }
     }
 
     #[test]

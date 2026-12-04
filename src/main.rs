@@ -6,7 +6,7 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use ticketmaster::config::{self, Config, Folders};
-use ticketmaster::folder::{Fix, Folder, NewTicket, Scope, Template, Ticket};
+use ticketmaster::folder::{Claim, Fix, Folder, NewTicket, Scope, Steal, Template, Ticket};
 use ticketmaster::id;
 use ticketmaster::short::{Color, Shorts};
 
@@ -41,6 +41,12 @@ enum Command {
         /// Only the tickets that are part of this one
         #[arg(long)]
         parent: Option<String>,
+        /// Only the tickets assigned to --as (or TK_AS)
+        #[arg(long)]
+        mine: bool,
+        /// Who you are, for --mine
+        #[arg(long = "as", env = "TK_AS")]
+        author: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -132,6 +138,37 @@ enum Command {
     Ui,
     /// Print the instructions for agents
     Skill,
+    /// Open tickets nobody has claimed whose blockers are all closed
+    Ready {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open tickets waiting on an open blocker, and what they wait on
+    Blocked {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record that BLOCKER must close before TICKET can start
+    Block { ticket: String, blocker: String },
+    /// Take BLOCKER off TICKET's blockers
+    Unblock { ticket: String, blocker: String },
+    /// Claim a ticket to work on it; fails if someone else holds it
+    Claim {
+        ticket: String,
+        /// Who is claiming it, such as claude-2
+        #[arg(long = "as", env = "TK_AS")]
+        author: Option<String>,
+        /// Take it from whoever holds it, noting whom it was taken from
+        #[arg(long)]
+        steal: bool,
+    },
+    /// Let go of a claimed ticket, putting its status back to new_status
+    Release { ticket: String },
+    /// Open claimed tickets: who holds each, since when, and the last note
+    Claims {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -190,9 +227,16 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             kind,
             priority,
             parent,
+            mine,
+            author,
             json,
         } => {
             let folder = open()?;
+            let me = match (mine, author) {
+                (false, _) => None,
+                (true, Some(a)) if !a.trim().is_empty() => Some(a.trim().to_owned()),
+                (true, _) => bail!("--mine needs --as NAME or TK_AS"),
+            };
             for p in &priority {
                 folder.config.check_priority(p)?;
             }
@@ -219,6 +263,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                             .is_some_and(|tp| tp.eq_ignore_ascii_case(&p.id))
                     })
                 })
+                .filter(|t| me.is_none() || t.assignee == me)
                 .collect();
             let shorts = Shorts::of(&folder)?;
             if json {
@@ -237,19 +282,25 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let text = std::fs::read_to_string(&t.path)?;
             let shorts = Shorts::of(&folder)?;
             let children = folder.children(&t.id)?;
+            let all = folder.list(Scope::All)?;
+            let blockers = blockers_of(&t, &all);
+            let blocks = folder.blocks(&t.id)?;
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "ticket": with_short(&t, &shorts)?,
                         "text": text,
-                        "children": children
+                        "children": children,
+                        "blocked_by": blockers.iter().filter_map(|(_, b)| b.as_ref()).collect::<Vec<_>>(),
+                        "blocks": blocks
                     }))?
                 );
             } else {
                 println!("{}", shorts.paint_path(&t.path, &t.id, Color::detect()));
                 print!("{text}");
                 print!("{}", children_section(&children));
+                print!("{}", blockers_section(&blockers, &blocks));
             }
         }
         Command::New {
@@ -383,6 +434,102 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 return Ok(ExitCode::from(1));
             }
         }
+        Command::Ready { json } => {
+            let folder = open()?;
+            let tickets = folder.ready()?;
+            let shorts = Shorts::of(&folder)?;
+            if json {
+                let tickets = tickets
+                    .iter()
+                    .map(|t| with_short(t, &shorts))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                println!("{}", serde_json::to_string_pretty(&tickets)?);
+            } else {
+                print_table(&tickets, &folder.config, &shorts, Color::detect());
+            }
+        }
+        Command::Blocked { json } => {
+            let folder = open()?;
+            let blocked = folder.blocked()?;
+            let shorts = Shorts::of(&folder)?;
+            if json {
+                let rows = blocked
+                    .iter()
+                    .map(|(t, by)| {
+                        let mut v = with_short(t, &shorts)?;
+                        v["open_blockers"] = json!(by);
+                        Ok(v)
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                print!(
+                    "{}",
+                    blocked_table(&blocked, &folder.config, &shorts, Color::detect())
+                );
+            }
+        }
+        Command::Block { ticket, blocker } => {
+            let folder = open()?;
+            let t = folder.block(&ticket, &blocker)?;
+            println!("{} is blocked by {}", t.id, t.blocked_by.join(", "));
+        }
+        Command::Unblock { ticket, blocker } => {
+            let folder = open()?;
+            let t = folder.unblock(&ticket, &blocker)?;
+            if t.blocked_by.is_empty() {
+                println!("{} is blocked by nothing", t.id);
+            } else {
+                println!("{} is blocked by {}", t.id, t.blocked_by.join(", "));
+            }
+        }
+        Command::Claim {
+            ticket,
+            author,
+            steal,
+        } => {
+            let folder = open()?;
+            let Some(author) = author else {
+                bail!("say who is claiming it with --as NAME or TK_AS");
+            };
+            let steal = if steal { Steal::Yes } else { Steal::No };
+            let c = folder.claim(&ticket, &author, steal, &ticketmaster::folder::note_stamp())?;
+            let from = c
+                .from
+                .map(|f| format!(", taken from {f}"))
+                .unwrap_or_default();
+            println!(
+                "{} claimed by {}{from}: {}",
+                c.ticket.id,
+                c.ticket.assignee.as_deref().unwrap_or(""),
+                c.ticket.path.display()
+            );
+        }
+        Command::Release { ticket } => {
+            let folder = open()?;
+            let (t, from) = folder.release(&ticket)?;
+            match from {
+                Some(f) => println!(
+                    "{} released by {f}; it's {} again",
+                    t.id,
+                    t.status.as_deref().unwrap_or("-")
+                ),
+                None => println!(
+                    "{} wasn't claimed; it's {}",
+                    t.id,
+                    t.status.as_deref().unwrap_or("-")
+                ),
+            }
+        }
+        Command::Claims { json } => {
+            let folder = open()?;
+            let claims = folder.claims()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&claims)?);
+            } else {
+                print!("{}", claims_table(&claims));
+            }
+        }
         Command::Adopt { path, kind } => {
             let folder = open()?;
             let t = folder.adopt(&path, kind.as_deref(), &mut id::draw)?;
@@ -462,6 +609,96 @@ fn children_section(children: &[Ticket]) -> String {
             t.status.as_deref().unwrap_or("-"),
             t.title
         ));
+    }
+    out
+}
+
+/// Each of a ticket's blockers by name, with the ticket it names if any.
+fn blockers_of(t: &Ticket, all: &[Ticket]) -> Vec<(String, Option<Ticket>)> {
+    t.blocked_by
+        .iter()
+        .map(|b| {
+            let found = all.iter().find(|o| o.id.eq_ignore_ascii_case(b)).cloned();
+            (b.clone(), found)
+        })
+        .collect()
+}
+
+/// What `tk show` prints after a ticket's children: what it waits on and
+/// what waits on it, each with its status. Nothing for a ticket with neither.
+fn blockers_section(blockers: &[(String, Option<Ticket>)], blocks: &[Ticket]) -> String {
+    let rows: Vec<(&str, &str, &str)> = blockers
+        .iter()
+        .map(|(name, t)| match t {
+            Some(t) => (
+                t.id.as_str(),
+                t.status.as_deref().unwrap_or("-"),
+                t.title.as_str(),
+            ),
+            None => (name.as_str(), "-", "(no such ticket)"),
+        })
+        .chain(blocks.iter().map(|t| {
+            (
+                t.id.as_str(),
+                t.status.as_deref().unwrap_or("-"),
+                t.title.as_str(),
+            )
+        }))
+        .collect();
+    let id_w = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
+    let status_w = rows.iter().map(|r| r.1.len()).max().unwrap_or(0);
+    let mut out = String::new();
+    for (heading, part) in [
+        ("Blocked by", &rows[..blockers.len()]),
+        ("Blocks", &rows[blockers.len()..]),
+    ] {
+        if part.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n{heading}:\n"));
+        for (id, status, title) in part {
+            out.push_str(&format!("  {id:id_w$}  {status:status_w$}  {title}\n"));
+        }
+    }
+    out
+}
+
+/// What `tk blocked` prints: the list's rows, each followed by the open
+/// tickets it waits on.
+fn blocked_table(
+    blocked: &[(Ticket, Vec<String>)],
+    config: &Config,
+    shorts: &Shorts,
+    color: Color,
+) -> String {
+    let tickets: Vec<Ticket> = blocked.iter().map(|(t, _)| t.clone()).collect();
+    table(&tickets, config, shorts, color)
+        .lines()
+        .zip(blocked)
+        .map(|(row, (_, by))| format!("{row}  ← {}\n", by.join(", ")))
+        .collect()
+}
+
+/// What `tk claims` prints: each claim's name, holder, when it was claimed
+/// and title, then its last note indented below.
+fn claims_table(claims: &[Claim]) -> String {
+    let w = |f: &dyn Fn(&Claim) -> usize| claims.iter().map(f).max().unwrap_or(0);
+    let id_w = w(&|c| c.ticket.id.len());
+    let who_w = w(&|c| c.ticket.assignee.as_deref().unwrap_or("").len());
+    let when_w = w(&|c| c.ticket.claimed.as_deref().unwrap_or("-").len());
+    let mut out = String::new();
+    for c in claims {
+        let stale = if c.stale { "  (stale)" } else { "" };
+        out.push_str(&format!(
+            "{:id_w$}  {:who_w$}  {:when_w$}  {}{stale}\n",
+            c.ticket.id,
+            c.ticket.assignee.as_deref().unwrap_or(""),
+            c.ticket.claimed.as_deref().unwrap_or("-"),
+            c.ticket.title,
+        ));
+        if let Some(n) = &c.last_note {
+            out.push_str(&format!("{:id_w$}  last note: {n}\n", ""));
+        }
     }
     out
 }
@@ -546,5 +783,72 @@ mod tests {
             "\nChildren:\n  DCV-llll  todo  Review page\n  DCV-mmmm  done  Threads\n"
         );
         assert_eq!(children_section(&folder.children("DCV-llll").unwrap()), "");
+    }
+
+    #[test]
+    fn show_lists_blockers_and_what_a_ticket_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(config::FILE),
+            toml::to_string(&Config::starter("DCV")).unwrap(),
+        )
+        .unwrap();
+        let note = |name: &str, front: &str| {
+            let id = name.split(' ').next().unwrap();
+            std::fs::write(
+                dir.path().join(format!("{name}.md")),
+                format!("---\nid: {id}\n{front}---\n"),
+            )
+            .unwrap();
+        };
+        note("DCV-kkkk Base", "status: done\n");
+        note(
+            "DCV-llll Middle",
+            "status: todo\nblocked_by:\n  - \"[[DCV-kkkk Base]]\"\n  - \"[[DCV-zzzz Gone]]\"\n",
+        );
+        note(
+            "DCV-mmmm Top",
+            "status: todo\nblocked_by:\n  - \"[[DCV-llll Middle]]\"\n",
+        );
+        let folder = Folder::open(dir.path()).unwrap();
+        let all = folder.list(Scope::All).unwrap();
+        let middle = folder.find("llll").unwrap();
+        assert_eq!(
+            blockers_section(
+                &blockers_of(&middle, &all),
+                &folder.blocks(&middle.id).unwrap()
+            ),
+            "\nBlocked by:\n  DCV-kkkk  done  Base\n  DCV-zzzz  -     (no such ticket)\n\nBlocks:\n  DCV-mmmm  todo  Top\n"
+        );
+        let base = folder.find("kkkk").unwrap();
+        assert_eq!(blockers_section(&blockers_of(&base, &all), &[]), "");
+
+        let shorts = Shorts::new("DCV", &all);
+        let blocked = folder.blocked().unwrap();
+        assert_eq!(
+            blocked_table(&blocked, &folder.config, &shorts, Color::Off),
+            "DCV-llll  todo  -  Middle  ← DCV-zzzz\nDCV-mmmm  todo  -  Top  ← DCV-llll\n"
+        );
+    }
+
+    #[test]
+    fn claims_show_holder_time_and_last_note() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(config::FILE),
+            toml::to_string(&Config::starter("DCV")).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("DCV-kkkk Job.md"),
+            "---\nid: DCV-kkkk\nstatus: doing\nassignee: claude-2\nclaimed: 2026-12-01T00:00:00Z\n---\n\n## Notes\n\n- 2026-12-01 09:00 claude-2: Started.\n",
+        )
+        .unwrap();
+        let folder = Folder::open(dir.path()).unwrap();
+        let now: jiff::Timestamp = "2026-12-04T00:00:00Z".parse().unwrap();
+        assert_eq!(
+            claims_table(&folder.claims_at(now).unwrap()),
+            "DCV-kkkk  claude-2  2026-12-01T00:00:00Z  Job  (stale)\n          last note: 2026-12-01 09:00 claude-2: Started.\n"
+        );
     }
 }

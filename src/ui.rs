@@ -78,6 +78,10 @@ pub struct App {
     list: ListState,
     statuses: Statuses,
     kind: Option<String>,
+    /// Only tickets assigned to this name, when set.
+    assignee: Option<String>,
+    /// Each ticket's open blockers, beside `tickets`.
+    blockers: Vec<Vec<String>>,
     query: String,
     mode: Mode,
     /// The selected ticket's text and how far it's scrolled.
@@ -114,6 +118,8 @@ impl App {
             list: ListState::default(),
             statuses: Statuses::Open,
             kind: None,
+            assignee: None,
+            blockers: vec![],
             query: String::new(),
             mode: Mode::Normal,
             detail: String::new(),
@@ -153,6 +159,11 @@ impl App {
                     .unwrap_or_default()
                     .to_lowercase()
             })
+            .collect();
+        self.blockers = self
+            .tickets
+            .iter()
+            .map(|t| self.folder.open_blockers(t, &self.tickets))
             .collect();
         self.seen = signature(&self.folder.dir);
         self.shorts = Shorts::new(&self.folder.config.prefix, &self.tickets);
@@ -364,6 +375,10 @@ impl App {
                 .kind
                 .as_ref()
                 .is_none_or(|k| t.kind.as_ref() == Some(k))
+            && self
+                .assignee
+                .as_ref()
+                .is_none_or(|a| t.assignee.as_ref() == Some(a))
             && (query.is_empty()
                 || t.id.to_lowercase().contains(&query)
                 || t.title.to_lowercase().contains(&query)
@@ -431,6 +446,27 @@ impl App {
                 .position(|x| x == k)
                 .and_then(|i| kinds.get(i + 1))
                 .cloned(),
+        };
+        self.refilter(None);
+    }
+
+    /// Moves the assignee filter on through the names tickets are assigned
+    /// to, in order, then back to everyone.
+    fn cycle_assignee(&mut self) {
+        let mut names: Vec<&String> = self
+            .tickets
+            .iter()
+            .filter_map(|t| t.assignee.as_ref())
+            .collect();
+        names.sort();
+        names.dedup();
+        self.assignee = match &self.assignee {
+            None => names.first().map(|n| (*n).clone()),
+            Some(a) => names
+                .iter()
+                .position(|n| *n == a)
+                .and_then(|i| names.get(i + 1))
+                .map(|n| (*n).clone()),
         };
         self.refilter(None);
     }
@@ -603,6 +639,7 @@ impl App {
             }
             KeyCode::Char('f') => self.cycle_filter(),
             KeyCode::Char('t') => self.cycle_kind(),
+            KeyCode::Char('a') => self.cycle_assignee(),
             KeyCode::Char('z') => self.toggle_fold(),
             KeyCode::Char('s') => self.pick_status(),
             KeyCode::Char('p') => self.pick_priority(),
@@ -874,7 +911,14 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
                     tree.push_str("▾ ");
                 }
             }
-            let title_room = room.saturating_sub(tree.chars().count());
+            // The assignee follows the title; a blocked ticket is dimmed.
+            let who = t
+                .assignee
+                .as_deref()
+                .map(|a| format!(" @{a}"))
+                .unwrap_or_default();
+            let blocked = !app.blockers[i].is_empty();
+            let title_room = room.saturating_sub(tree.chars().count() + who.chars().count());
             let mut spans = name_spans(&app.shorts, &t.id);
             spans.push(Span::raw(" ".repeat(id_w - t.id.len() + 1)));
             spans.extend([
@@ -893,7 +937,12 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
                 })
                 .dark_gray(),
                 Span::raw(tree).dark_gray(),
-                Span::raw(ellipsis(&t.title, title_room)),
+                if blocked {
+                    Span::raw(ellipsis(&t.title, title_room)).dark_gray()
+                } else {
+                    Span::raw(ellipsis(&t.title, title_room))
+                },
+                Span::raw(who).cyan(),
             ]);
             ListItem::new(Line::from(spans))
         })
@@ -905,6 +954,9 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
     }];
     if let Some(k) = &app.kind {
         filters.push(k.clone());
+    }
+    if let Some(a) = &app.assignee {
+        filters.push(format!("@{a}"));
     }
     if !app.query.is_empty() || app.mode == Mode::Search {
         filters.push(format!("/{}", app.query));
@@ -962,9 +1014,39 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect) {
                     .unwrap_or_default(),
             )
             .dark_gray(),
+            Span::raw(
+                t.assignee
+                    .as_deref()
+                    .map(|a| format!(" @{a}"))
+                    .unwrap_or_default(),
+            )
+            .cyan(),
         ]),
-        Line::default(),
     ];
+    // What it waits on, with each blocker's status.
+    if !t.blocked_by.is_empty() {
+        let mut spans = vec![Span::raw("Blocked by ").dark_gray()];
+        for (n, b) in t.blocked_by.iter().enumerate() {
+            if n > 0 {
+                spans.push(Span::raw(", ").dark_gray());
+            }
+            let status = app
+                .tickets
+                .iter()
+                .find(|o| o.id.eq_ignore_ascii_case(b))
+                .map(|o| o.status.clone());
+            spans.push(Span::raw(b.clone()));
+            spans.push(match status {
+                Some(s) => Span::styled(
+                    format!(" {}", s.as_deref().unwrap_or("-")),
+                    status_style(app, s.as_deref()),
+                ),
+                None => Span::raw(" missing").red(),
+            });
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::default());
     lines.extend(body_lines(&app.detail));
     let para = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
@@ -1046,7 +1128,7 @@ fn draw_bar(frame: &mut Frame, app: &App, area: Rect) {
         (Some(m), _) => Line::from(m.clone()).yellow(),
         (None, Mode::Search) => Line::from("type to search · Enter keep · Esc clear").dark_gray(),
         (None, _) => Line::from(
-            "j/k move · / search · f status · t kind · s status · u undo · n new · e edit · o Obsidian · ? help · q quit",
+            "j/k move · / search · f status · t kind · a assignee · s status · u undo · n new · e edit · o Obsidian · ? help · q quit",
         )
         .dark_gray(),
     };
@@ -1077,6 +1159,7 @@ fn draw_help(frame: &mut Frame) {
         ("/", "search names, titles and text"),
         ("f", "filter by status: open, all, then each"),
         ("t", "filter by kind"),
+        ("a", "filter by assignee"),
         ("z", "fold or unfold a parent's children"),
         ("s", "pick a status (1–9 or Enter)"),
         ("] [", "next or previous status"),
@@ -1655,5 +1738,38 @@ mod tests {
         let spans = inline_spans("See [[DCV-1 Thing|thing]] and `x`.");
         let text: Vec<_> = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, ["See ", "thing", " and ", "x", "."]);
+    }
+
+    #[test]
+    fn a_filters_by_assignee_and_blocked_tickets_show_their_blockers() {
+        let (dir, _) = app();
+        let note = |name: &str, front: &str| {
+            let id = name.split(' ').next().unwrap();
+            fs::write(
+                dir.path().join(format!("{name}.md")),
+                format!("---\nid: {id}\nstatus: doing\n{front}---\nText.\n"),
+            )
+            .unwrap();
+        };
+        note("DCV-nnnn Claimed by a", "assignee: agent-a\n");
+        note(
+            "DCV-oooo Claimed by b",
+            "assignee: agent-b\nblocked_by:\n  - \"[[DCV-kkkk Alpha]]\"\n",
+        );
+        let mut app = App::new(Folder::open(dir.path()).unwrap()).unwrap();
+        assert_eq!(ids(&app).len(), 4);
+        press(&mut app, "a");
+        assert_eq!(ids(&app), ["DCV-nnnn"]);
+        let s = screen(&mut app);
+        assert!(s.contains("@agent-a"), "{s}");
+        assert!(s.contains("open · @agent-a · 1 of 5"), "{s}");
+        press(&mut app, "a");
+        assert_eq!(ids(&app), ["DCV-oooo"]);
+        let s = screen(&mut app);
+        assert!(s.contains("Blocked by DCV-kkkk todo"), "{s}");
+        assert_eq!(app.blockers[app.shown[0]], ["DCV-kkkk"]);
+        press(&mut app, "a");
+        assert_eq!(app.assignee, None);
+        assert_eq!(ids(&app).len(), 4);
     }
 }

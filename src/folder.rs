@@ -28,7 +28,45 @@ pub struct Ticket {
     /// The name of the ticket this one is part of, from front matter's
     /// `parent`, which is usually a link such as `"[[DCV-kqzv Title]]"`.
     pub parent: Option<String>,
+    /// The names of the tickets that must close before this one can start,
+    /// from front matter's `blocked_by` links.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<String>,
+    /// Who has claimed it, or did the work once it's closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    /// When it was claimed, as `tk claim` wrote it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claimed: Option<String>,
     pub path: PathBuf,
+}
+
+/// The front-matter field listing a ticket's blockers.
+pub const BLOCKED_BY: &str = "blocked_by";
+
+/// Whether `claim` may take a ticket another agent holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Steal {
+    No,
+    Yes,
+}
+
+/// What `claim` did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Claimed {
+    pub ticket: Ticket,
+    /// Who held it before, when it was stolen.
+    pub from: Option<String>,
+}
+
+/// An open ticket someone has claimed, as `tk claims` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Claim {
+    pub ticket: Ticket,
+    /// The last note's first line, such as `2026-12-04 15:20 claude-2: Found it.`
+    pub last_note: Option<String>,
+    /// Whether it has gone longer than `stale_claim` without a note.
+    pub stale: bool,
 }
 
 /// A markdown note in the folder that isn't a ticket, because it has no id.
@@ -118,6 +156,22 @@ pub enum Problem {
         path: PathBuf,
         parent: String,
     },
+    /// A ticket's `blocked_by` names no ticket in the folder.
+    MissingBlocker {
+        path: PathBuf,
+        blocker: String,
+    },
+    /// Tickets that block each other round in a circle, so none can start.
+    BlockerCycle {
+        ids: Vec<String>,
+    },
+    /// A claim with no claim or note for longer than `stale_claim`.
+    StaleClaim {
+        path: PathBuf,
+        assignee: String,
+        /// When it was last touched: claimed or noted.
+        since: String,
+    },
 }
 
 impl std::fmt::Display for Problem {
@@ -155,6 +209,28 @@ impl std::fmt::Display for Problem {
             Problem::MissingParent { path, parent } => {
                 write!(f, "{}: parent {parent} names no ticket here", name(path))
             }
+            Problem::MissingBlocker { path, blocker } => {
+                write!(f, "{}: blocker {blocker} names no ticket here", name(path))
+            }
+            Problem::BlockerCycle { ids } => {
+                let mut round = ids.clone();
+                round.extend(ids.first().cloned());
+                write!(
+                    f,
+                    "{} block each other in a circle: {}",
+                    ids.join(", "),
+                    round.join(" ← ")
+                )
+            }
+            Problem::StaleClaim {
+                path,
+                assignee,
+                since,
+            } => write!(
+                f,
+                "{}: claimed by {assignee} with nothing since {since}; probably abandoned (`tk release` or `tk claim --steal`)",
+                name(path)
+            ),
         }
     }
 }
@@ -413,6 +489,7 @@ impl Folder {
                 "priority" => self.config.check_priority(value)?,
                 "id" => bail!("a ticket's id doesn't change; `tk doctor --fix` renames duplicates"),
                 "created" => bail!("created records when the ticket was made"),
+                BLOCKED_BY => bail!("use `tk block` and `tk unblock` to change blocked_by"),
                 "parent" => {
                     let link = self.parent_value(&ticket, value)?;
                     changes.last_mut().expect("pushed above").to = link.clone();
@@ -527,6 +604,11 @@ impl Folder {
 
     /// Everything wrong in the folder.
     pub fn problems(&self) -> anyhow::Result<Vec<Problem>> {
+        self.problems_at(jiff::Timestamp::now())
+    }
+
+    /// Everything wrong in the folder, judging claims as stale at `now`.
+    pub fn problems_at(&self, now: jiff::Timestamp) -> anyhow::Result<Vec<Problem>> {
         let (tickets, strays) = self.scan()?;
         let mut problems = Vec::new();
         let mut by_id: Vec<(String, Vec<PathBuf>)> = Vec::new();
@@ -599,9 +681,24 @@ impl Folder {
                     parent: parent.clone(),
                 });
             }
+            // So is a blocker that names no ticket.
+            let missing_blockers: Vec<&String> = t
+                .blocked_by
+                .iter()
+                .filter(|b| !tickets.iter().any(|o| o.id.eq_ignore_ascii_case(b)))
+                .collect();
+            for blocker in &missing_blockers {
+                problems.push(Problem::MissingBlocker {
+                    path: t.path.clone(),
+                    blocker: (*blocker).clone(),
+                });
+            }
             let text = fs::read_to_string(&t.path)?;
             for target in note::links(&text) {
-                if missing_parent.is_some_and(|p| target.split(' ').next() == Some(p)) {
+                let first = target.split(' ').next();
+                if missing_parent.is_some_and(|p| first == Some(p))
+                    || missing_blockers.iter().any(|b| first == Some(b.as_str()))
+                {
                     continue;
                 }
                 if target.starts_with(&ticket_link) && !stems.iter().any(|s| s == target) {
@@ -610,6 +707,20 @@ impl Folder {
                         target: target.to_owned(),
                     });
                 }
+            }
+        }
+        for ids in blocker_cycles(&tickets) {
+            problems.push(Problem::BlockerCycle { ids });
+        }
+        let stale = self.config.stale_claim()?;
+        for t in tickets.iter().filter(|t| self.is_claimed(t)) {
+            let since = last_touched(t)?;
+            if now.duration_since(since) > stale {
+                problems.push(Problem::StaleClaim {
+                    path: t.path.clone(),
+                    assignee: t.assignee.clone().unwrap_or_default(),
+                    since: since.round(jiff::Unit::Second)?.to_string(),
+                });
             }
         }
         problems.sort_by_key(|p| match p {
@@ -759,6 +870,318 @@ impl Folder {
     }
 }
 
+/// Dependencies and claims: what can start, and who is on what.
+impl Folder {
+    /// Whether someone holds the ticket: it's open and has an assignee. A
+    /// closed ticket keeps its assignee as a record of who did it.
+    pub fn is_claimed(&self, t: &Ticket) -> bool {
+        t.assignee.is_some() && !self.config.is_closed(t.status.as_deref())
+    }
+
+    /// The blockers of `t` that are still open, by name. A blocker that
+    /// names no ticket counts as open, since nothing says it's done.
+    pub fn open_blockers(&self, t: &Ticket, tickets: &[Ticket]) -> Vec<String> {
+        t.blocked_by
+            .iter()
+            .filter(|b| {
+                tickets
+                    .iter()
+                    .find(|o| o.id.eq_ignore_ascii_case(b))
+                    .is_none_or(|o| !self.config.is_closed(o.status.as_deref()))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Open tickets nobody has claimed whose blockers are all closed, in
+    /// list order: what an agent can pick up now.
+    pub fn ready(&self) -> anyhow::Result<Vec<Ticket>> {
+        let all = self.list(Scope::All)?;
+        Ok(all
+            .iter()
+            .filter(|t| !self.config.is_closed(t.status.as_deref()))
+            .filter(|t| !self.is_claimed(t) && self.open_blockers(t, &all).is_empty())
+            .cloned()
+            .collect())
+    }
+
+    /// Open tickets with an open blocker, each with those blockers.
+    pub fn blocked(&self) -> anyhow::Result<Vec<(Ticket, Vec<String>)>> {
+        let all = self.list(Scope::All)?;
+        Ok(all
+            .iter()
+            .filter(|t| !self.config.is_closed(t.status.as_deref()))
+            .map(|t| (t.clone(), self.open_blockers(t, &all)))
+            .filter(|(_, b)| !b.is_empty())
+            .collect())
+    }
+
+    /// The tickets `id` blocks, open or not, in list order.
+    pub fn blocks(&self, id: &str) -> anyhow::Result<Vec<Ticket>> {
+        Ok(self
+            .list(Scope::All)?
+            .into_iter()
+            .filter(|t| t.blocked_by.iter().any(|b| b.eq_ignore_ascii_case(id)))
+            .collect())
+    }
+
+    /// Records that `blocker` must close before the ticket can start, as a
+    /// link in its `blocked_by`. Refuses a ticket blocking itself, directly
+    /// or round a circle. Blocking twice changes nothing.
+    pub fn block(&self, reference: &str, blocker: &str) -> anyhow::Result<Ticket> {
+        let _lock = Lock::take(&self.dir)?;
+        let ticket = self.find(reference)?;
+        let blocker = self.find(blocker)?;
+        if ticket.id.eq_ignore_ascii_case(&blocker.id) {
+            bail!("{} can't block itself", ticket.id);
+        }
+        let (tickets, _) = self.scan()?;
+        // Walk what the blocker waits on; reaching the ticket is a circle.
+        let mut todo = vec![blocker.id.clone()];
+        let mut seen: Vec<String> = Vec::new();
+        while let Some(id) = todo.pop() {
+            if id.eq_ignore_ascii_case(&ticket.id) {
+                bail!(
+                    "{} already waits on {}, so it can't block it",
+                    blocker.id,
+                    ticket.id
+                );
+            }
+            if seen.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
+                continue;
+            }
+            seen.push(id.clone());
+            if let Some(t) = tickets.iter().find(|t| t.id.eq_ignore_ascii_case(&id)) {
+                todo.extend(t.blocked_by.iter().cloned());
+            }
+        }
+        if ticket
+            .blocked_by
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(&blocker.id))
+        {
+            return Ok(ticket);
+        }
+        let text = fs::read_to_string(&ticket.path)?;
+        let mut items = note::list(&text, BLOCKED_BY);
+        items.push(parent_link(&blocker));
+        let text = note::set_list(&text, BLOCKED_BY, &items);
+        fs::write(&ticket.path, &text)?;
+        Ok(read_ticket(&ticket.path, &text).expect("blocking keeps the id"))
+    }
+
+    /// Takes `blocker` out of the ticket's `blocked_by`, and the field with
+    /// it when it was the last. `blocker` may name a ticket that's gone.
+    pub fn unblock(&self, reference: &str, blocker: &str) -> anyhow::Result<Ticket> {
+        let _lock = Lock::take(&self.dir)?;
+        let ticket = self.find(reference)?;
+        let name = match self.find(blocker) {
+            Ok(b) => b.id,
+            Err(_) => blocker.to_owned(),
+        };
+        let text = fs::read_to_string(&ticket.path)?;
+        let items = note::list(&text, BLOCKED_BY);
+        let kept: Vec<String> = items
+            .iter()
+            .filter(|i| !parent_name(i).is_some_and(|n| n.eq_ignore_ascii_case(&name)))
+            .cloned()
+            .collect();
+        if kept.len() == items.len() {
+            bail!("{} isn't blocked by {name}", ticket.id);
+        }
+        let text = if kept.is_empty() {
+            note::remove_field(&text, BLOCKED_BY)
+        } else {
+            note::set_list(&text, BLOCKED_BY, &kept)
+        };
+        fs::write(&ticket.path, &text)?;
+        Ok(read_ticket(&ticket.path, &text).expect("unblocking keeps the id"))
+    }
+
+    /// Claims an open ticket for `name`: sets its status to the config's
+    /// claimed status, `assignee` to `name` and `claimed` to now, all under
+    /// the folder's lock. Fails if someone else holds it, unless stealing,
+    /// which records whom it was taken from in a note stamped `stamp`.
+    pub fn claim(
+        &self,
+        reference: &str,
+        name: &str,
+        steal: Steal,
+        stamp: &str,
+    ) -> anyhow::Result<Claimed> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("say who is claiming it with --as NAME or TK_AS");
+        }
+        let _lock = Lock::take(&self.dir)?;
+        let ticket = self.find(reference)?;
+        if self.config.is_closed(ticket.status.as_deref()) {
+            bail!(
+                "{} is {}; only open tickets can be claimed",
+                ticket.id,
+                ticket.status.as_deref().unwrap_or("closed")
+            );
+        }
+        let from = match &ticket.assignee {
+            Some(holder) if holder != name => match steal {
+                Steal::No => bail!(
+                    "{} is claimed by {holder}{}; pick another with `tk ready`, or take it with `tk claim --steal` if it was abandoned",
+                    ticket.id,
+                    ticket
+                        .claimed
+                        .as_deref()
+                        .map(|c| format!(" since {c}"))
+                        .unwrap_or_default()
+                ),
+                Steal::Yes => Some(holder.clone()),
+            },
+            _ => None,
+        };
+        let mut text = fs::read_to_string(&ticket.path)?;
+        text = note::set_field(&text, "status", self.config.claimed_status());
+        text = note::set_field(&text, "assignee", name);
+        text = note::set_field(&text, "claimed", &now());
+        if let Some(holder) = &from {
+            let entry =
+                note::note_entry(stamp, Some(name), &format!("Took this over from {holder}."));
+            text = note::add_note(&text, &entry, &self.footer_heading());
+        }
+        fs::write(&ticket.path, &text)?;
+        Ok(Claimed {
+            ticket: read_ticket(&ticket.path, &text).expect("claiming keeps the id"),
+            from,
+        })
+    }
+
+    /// Lets go of a claim: clears `assignee` and `claimed` and puts the
+    /// status back to `new_status`. Gives the ticket and who held it.
+    pub fn release(&self, reference: &str) -> anyhow::Result<(Ticket, Option<String>)> {
+        let _lock = Lock::take(&self.dir)?;
+        let ticket = self.find(reference)?;
+        if self.config.is_closed(ticket.status.as_deref()) {
+            bail!(
+                "{} is closed; its assignee stays as a record of who did it",
+                ticket.id
+            );
+        }
+        let mut text = fs::read_to_string(&ticket.path)?;
+        text = note::set_field(&text, "status", &self.config.new_status);
+        text = note::remove_field(&text, "assignee");
+        text = note::remove_field(&text, "claimed");
+        fs::write(&ticket.path, &text)?;
+        Ok((
+            read_ticket(&ticket.path, &text).expect("releasing keeps the id"),
+            ticket.assignee,
+        ))
+    }
+
+    /// Open claimed tickets in list order, with each one's last note and
+    /// whether it looks abandoned at `now`.
+    pub fn claims_at(&self, now: jiff::Timestamp) -> anyhow::Result<Vec<Claim>> {
+        let stale = self.config.stale_claim()?;
+        let mut out = Vec::new();
+        for t in self.list(Scope::Open)? {
+            if !self.is_claimed(&t) {
+                continue;
+            }
+            let text = fs::read_to_string(&t.path)?;
+            out.push(Claim {
+                last_note: note::last_note(&text),
+                stale: now.duration_since(last_touched(&t)?) > stale,
+                ticket: t,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn claims(&self) -> anyhow::Result<Vec<Claim>> {
+        self.claims_at(jiff::Timestamp::now())
+    }
+}
+
+/// When a claimed ticket was last touched: the later of when it was claimed
+/// and its last note, or when its file changed if it has neither.
+fn last_touched(t: &Ticket) -> anyhow::Result<jiff::Timestamp> {
+    let text = fs::read_to_string(&t.path)?;
+    let claimed = t
+        .claimed
+        .as_deref()
+        .and_then(|c| c.parse::<jiff::Timestamp>().ok());
+    let noted = note::last_note(&text).and_then(|n| note_time(&n));
+    Ok(claimed
+        .into_iter()
+        .chain(noted)
+        .max()
+        .or_else(|| modified(&t.path).and_then(|m| jiff::Timestamp::try_from(m).ok()))
+        .unwrap_or_else(jiff::Timestamp::now))
+}
+
+/// The time a note entry was stamped, read as local time as `note_stamp`
+/// writes it.
+fn note_time(entry: &str) -> Option<jiff::Timestamp> {
+    let stamp = entry.get(..16)?;
+    let civil = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M", stamp).ok()?;
+    civil
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .ok()
+        .map(|z| z.timestamp())
+}
+
+/// Every circle of blockers, each once, as names starting from the
+/// smallest: `[A, B]` means A waits on B and B waits on A.
+fn blocker_cycles(tickets: &[Ticket]) -> Vec<Vec<String>> {
+    let index = |name: &str| tickets.iter().position(|t| t.id.eq_ignore_ascii_case(name));
+    let edges: Vec<Vec<usize>> = tickets
+        .iter()
+        .map(|t| t.blocked_by.iter().filter_map(|b| index(b)).collect())
+        .collect();
+    #[derive(Clone, Copy, PartialEq)]
+    enum Seen {
+        Not,
+        OnPath,
+        Done,
+    }
+    let mut seen = vec![Seen::Not; tickets.len()];
+    let mut cycles: Vec<Vec<String>> = Vec::new();
+    for start in 0..tickets.len() {
+        if seen[start] != Seen::Not {
+            continue;
+        }
+        seen[start] = Seen::OnPath;
+        // Each step on the path, with the next of its edges to follow.
+        let mut path: Vec<(usize, usize)> = vec![(start, 0)];
+        while let Some(top) = path.last_mut() {
+            let node = top.0;
+            let Some(&to) = edges[node].get(top.1) else {
+                seen[node] = Seen::Done;
+                path.pop();
+                continue;
+            };
+            top.1 += 1;
+            match seen[to] {
+                Seen::Not => {
+                    seen[to] = Seen::OnPath;
+                    path.push((to, 0));
+                }
+                Seen::OnPath => {
+                    let from = path.iter().position(|(n, _)| *n == to).unwrap_or(0);
+                    let mut ids: Vec<String> = path[from..]
+                        .iter()
+                        .map(|(n, _)| tickets[*n].id.clone())
+                        .collect();
+                    let first = (0..ids.len()).min_by_key(|&i| &ids[i]).unwrap_or(0);
+                    ids.rotate_left(first);
+                    if !cycles.contains(&ids) {
+                        cycles.push(ids);
+                    }
+                }
+                Seen::Done => {}
+            }
+        }
+    }
+    cycles
+}
+
 /// The ticket a note is, if its front matter gives it an id. The title is
 /// front matter's `title`, or else the file's name with the id taken off.
 pub fn read_ticket(path: &Path, text: &str) -> Option<Ticket> {
@@ -778,6 +1201,12 @@ pub fn read_ticket(path: &Path, text: &str) -> Option<Ticket> {
         priority: note::field(text, "priority"),
         created: note::field(text, "created"),
         parent: note::field(text, "parent").and_then(|p| parent_name(&p)),
+        blocked_by: note::list(text, BLOCKED_BY)
+            .iter()
+            .filter_map(|b| parent_name(b))
+            .collect(),
+        assignee: note::field(text, "assignee"),
+        claimed: note::field(text, "claimed"),
         path: path.to_owned(),
     })
 }
@@ -1712,5 +2141,312 @@ mod tests {
         );
         assert!(folder.note("kqzv", None, "  \n", "T").is_err());
         assert!(!folder.dir.join(LOCK).exists());
+    }
+
+    /// Writes a ticket by hand with the given extra front matter.
+    fn ticket(folder: &Folder, name: &str, status: &str, front: &str) {
+        let id = name.split(' ').next().unwrap();
+        fs::write(
+            folder.dir.join(format!("{name}.md")),
+            format!("---\nid: {id}\nstatus: {status}\n{front}---\nProse.\n"),
+        )
+        .unwrap();
+    }
+
+    fn names(tickets: &[Ticket]) -> Vec<&str> {
+        tickets.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    #[test]
+    fn ready_waits_for_open_blockers_to_close() {
+        let (_d, folder) = folder();
+        ticket(&folder, "DCV-kkkk Base", "todo", "");
+        ticket(
+            &folder,
+            "DCV-llll On top",
+            "todo",
+            "blocked_by:\n  - \"[[DCV-kkkk Base]]\"\n",
+        );
+        assert_eq!(names(&folder.ready().unwrap()), ["DCV-kkkk"]);
+        let blocked = folder.blocked().unwrap();
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].0.id, "DCV-llll");
+        assert_eq!(blocked[0].1, ["DCV-kkkk"]);
+        assert_eq!(names(&folder.blocks("DCV-kkkk").unwrap()), ["DCV-llll"]);
+        folder
+            .set("kkkk", &[("status".into(), "done".into())])
+            .unwrap();
+        assert_eq!(names(&folder.ready().unwrap()), ["DCV-llll"]);
+        assert!(folder.blocked().unwrap().is_empty());
+    }
+
+    #[test]
+    fn block_and_unblock_write_the_link_and_leave_the_prose() {
+        let (_d, folder) = folder();
+        let base = folder
+            .create(&new("Base", "bug"), &mut draws(&["kkkk"]))
+            .unwrap();
+        folder
+            .create(&new("Other", "bug"), &mut draws(&["mmmm"]))
+            .unwrap();
+        let top = folder
+            .create(
+                &NewTicket {
+                    body: "Line.\nblocked_by: not front matter\n",
+                    ..new("Top", "bug")
+                },
+                &mut draws(&["llll"]),
+            )
+            .unwrap();
+        let before = fs::read_to_string(&top.path).unwrap();
+        let t = folder.block("ll", "kk").unwrap();
+        assert_eq!(t.blocked_by, ["DCV-kkkk"]);
+        let once = fs::read_to_string(&top.path).unwrap();
+        assert_eq!(
+            once,
+            before.replace(
+                "  - dcv/ticket\n---",
+                "  - dcv/ticket\nblocked_by:\n  - \"[[DCV-kkkk Base]]\"\n---"
+            )
+        );
+        // Blocking twice changes nothing; a second blocker is added.
+        folder.block("llll", "DCV-kkkk").unwrap();
+        assert_eq!(fs::read_to_string(&top.path).unwrap(), once);
+        let t = folder.block("llll", "mmmm").unwrap();
+        assert_eq!(t.blocked_by, ["DCV-kkkk", "DCV-mmmm"]);
+        let t = folder.unblock("llll", "mmmm").unwrap();
+        assert_eq!(t.blocked_by, ["DCV-kkkk"]);
+        assert_eq!(fs::read_to_string(&top.path).unwrap(), once);
+        let t = folder.unblock("llll", &base.id).unwrap();
+        assert!(t.blocked_by.is_empty());
+        assert_eq!(fs::read_to_string(&top.path).unwrap(), before);
+        assert!(folder.unblock("llll", "kkkk").is_err());
+        // set won't write blocked_by as a scalar.
+        assert!(
+            folder
+                .set("llll", &[("blocked_by".into(), "kkkk".into())])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn block_refuses_a_ticket_waiting_on_itself() {
+        let (_d, folder) = folder();
+        ticket(&folder, "DCV-kkkk A", "todo", "");
+        ticket(
+            &folder,
+            "DCV-llll B",
+            "todo",
+            "blocked_by: \"[[DCV-kkkk A]]\"\n",
+        );
+        ticket(
+            &folder,
+            "DCV-mmmm C",
+            "todo",
+            "blocked_by: [\"[[DCV-llll B]]\"]\n",
+        );
+        let err = folder.block("kkkk", "kkkk").unwrap_err();
+        assert!(err.to_string().contains("can't block itself"), "{err}");
+        let err = folder.block("kkkk", "mmmm").unwrap_err();
+        assert!(err.to_string().contains("already waits on"), "{err}");
+        // A blocker that's gone can still be taken off.
+        ticket(
+            &folder,
+            "DCV-nnnn D",
+            "todo",
+            "blocked_by:\n  - \"[[DCV-zzzz Gone]]\"\n",
+        );
+        assert!(
+            folder
+                .unblock("nnnn", "DCV-zzzz")
+                .unwrap()
+                .blocked_by
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn doctor_reports_a_missing_blocker_and_a_circle() {
+        let (_d, folder) = folder();
+        ticket(
+            &folder,
+            "DCV-kkkk A",
+            "todo",
+            "blocked_by:\n  - \"[[DCV-llll B]]\"\n  - \"[[DCV-zzzz Gone]]\"\n",
+        );
+        ticket(
+            &folder,
+            "DCV-llll B",
+            "todo",
+            "blocked_by:\n  - \"[[DCV-mmmm C]]\"\n",
+        );
+        ticket(
+            &folder,
+            "DCV-mmmm C",
+            "todo",
+            "blocked_by:\n  - \"[[DCV-kkkk A]]\"\n",
+        );
+        let shown: Vec<String> = folder
+            .problems()
+            .unwrap()
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        // The missing blocker once, not again as a broken link.
+        assert_eq!(
+            shown,
+            [
+                "DCV-kkkk A.md: blocker DCV-zzzz names no ticket here",
+                "DCV-kkkk, DCV-llll, DCV-mmmm block each other in a circle: DCV-kkkk ← DCV-llll ← DCV-mmmm ← DCV-kkkk",
+            ]
+        );
+        // Nothing in the circle is ready, and a missing blocker counts as open.
+        assert!(folder.ready().unwrap().is_empty());
+    }
+
+    #[test]
+    fn two_claims_racing_for_one_ticket_one_wins() {
+        let (_d, folder) = folder();
+        folder
+            .create(&new("Contested", "bug"), &mut draws(&["kkkk"]))
+            .unwrap();
+        let folder = std::sync::Arc::new(folder);
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let folder = folder.clone();
+                std::thread::spawn(move || {
+                    folder.claim("kkkk", &format!("agent-{i}"), Steal::No, "T")
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let winners: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+        assert_eq!(winners.len(), 1);
+        let winner = winners[0].ticket.assignee.clone().unwrap();
+        for e in results.iter().filter_map(|r| r.as_ref().err()) {
+            assert!(
+                e.to_string().contains(&format!("claimed by {winner}")),
+                "{e}"
+            );
+        }
+        let t = folder.find("kkkk").unwrap();
+        assert_eq!(t.status.as_deref(), Some("doing"));
+        assert!(t.claimed.is_some());
+        // Claiming again as the holder is fine.
+        assert!(folder.claim("kkkk", &winner, Steal::No, "T").is_ok());
+    }
+
+    #[test]
+    fn release_makes_a_ticket_claimable_again() {
+        let (_d, folder) = folder();
+        let t = folder
+            .create(&new("Job", "bug"), &mut draws(&["kkkk"]))
+            .unwrap();
+        let before = fs::read_to_string(&t.path).unwrap();
+        folder.claim("kkkk", "a", Steal::No, "T").unwrap();
+        assert!(folder.ready().unwrap().is_empty());
+        assert_eq!(folder.claims().unwrap().len(), 1);
+        let (t, from) = folder.release("kkkk").unwrap();
+        assert_eq!(from.as_deref(), Some("a"));
+        assert_eq!(t.assignee, None);
+        // Back where it started, byte for byte.
+        assert_eq!(fs::read_to_string(&t.path).unwrap(), before);
+        assert_eq!(names(&folder.ready().unwrap()), ["DCV-kkkk"]);
+        assert_eq!(
+            folder
+                .claim("kkkk", "b", Steal::No, "T")
+                .unwrap()
+                .ticket
+                .assignee
+                .as_deref(),
+            Some("b")
+        );
+    }
+
+    #[test]
+    fn closed_tickets_cannot_be_claimed_and_keep_their_assignee() {
+        let (_d, folder) = folder();
+        folder
+            .create(&new("Job", "bug"), &mut draws(&["kkkk"]))
+            .unwrap();
+        folder.claim("kkkk", "a", Steal::No, "T").unwrap();
+        folder
+            .set("kkkk", &[("status".into(), "done".into())])
+            .unwrap();
+        let t = folder.find("kkkk").unwrap();
+        assert_eq!(t.assignee.as_deref(), Some("a"));
+        assert!(!folder.is_claimed(&t));
+        assert!(folder.claims().unwrap().is_empty());
+        let err = folder.claim("kkkk", "b", Steal::Yes, "T").unwrap_err();
+        assert!(err.to_string().contains("only open tickets"), "{err}");
+        assert!(folder.release("kkkk").is_err());
+        assert!(folder.claim("kkkk", " ", Steal::No, "T").is_err());
+    }
+
+    #[test]
+    fn doctor_reports_a_claim_gone_quiet_and_steal_takes_it() {
+        let (_d, folder) = folder();
+        ticket(
+            &folder,
+            "DCV-kkkk Old",
+            "doing",
+            "assignee: a\nclaimed: 2026-12-01T00:00:00Z\n",
+        );
+        ticket(
+            &folder,
+            "DCV-llll Busy",
+            "doing",
+            "assignee: b\nclaimed: 2026-12-01T00:00:00Z\n",
+        );
+        // b noted recently, which keeps its claim alive.
+        let now: jiff::Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+        let recent = now
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M")
+            .to_string();
+        folder
+            .note("llll", Some("b"), "Still going.", &recent)
+            .unwrap();
+        let shown: Vec<String> = folder
+            .problems_at(now)
+            .unwrap()
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "DCV-kkkk Old.md: claimed by a with nothing since 2026-12-01T00:00:00Z; probably abandoned (`tk release` or `tk claim --steal`)"
+            ]
+        );
+        let claims = folder.claims_at(now).unwrap();
+        let stale: Vec<_> = claims
+            .iter()
+            .map(|c| (c.ticket.id.as_str(), c.stale))
+            .collect();
+        assert_eq!(stale, [("DCV-kkkk", true), ("DCV-llll", false)]);
+        assert!(
+            claims[1]
+                .last_note
+                .as_deref()
+                .unwrap()
+                .ends_with("b: Still going.")
+        );
+
+        let err = folder.claim("kkkk", "c", Steal::No, "T").unwrap_err();
+        assert!(
+            err.to_string().contains("claimed by a since 2026-12-01"),
+            "{err}"
+        );
+        let taken = folder
+            .claim("kkkk", "c", Steal::Yes, "2026-12-04 12:00")
+            .unwrap();
+        assert_eq!(taken.from.as_deref(), Some("a"));
+        assert_eq!(taken.ticket.assignee.as_deref(), Some("c"));
+        let text = fs::read_to_string(&taken.ticket.path).unwrap();
+        assert!(
+            text.contains("## Notes\n\n- 2026-12-04 12:00 c: Took this over from a.\n"),
+            "{text}"
+        );
     }
 }
